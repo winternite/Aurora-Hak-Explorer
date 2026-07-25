@@ -2,6 +2,10 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.4 — 2026-07-25
+
+- Make the file, size, and name columns resizable.
+
 ## 1.3.3 — 2026-07-23
 
 - On KDE Plasma Wayland, open AHE on the monitor from which it was launched,
