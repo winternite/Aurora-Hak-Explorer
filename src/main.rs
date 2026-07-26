@@ -46,6 +46,9 @@ const IMPORT_FRAME_BUDGET: Duration = Duration::from_millis(8);
 const MAX_DROPPED_DIRECTORY_FILES: usize = 1_000_000;
 const MAX_UNDO_STEPS: usize = 32;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [160.0, 80.0, 90.0];
+const MIN_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [80.0, 55.0, 65.0];
+const MAX_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [600.0, 180.0, 180.0];
 const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
 type TextureDependencies = BTreeMap<String, Vec<archive::Entry>>;
 type TextureDependencyResult = (PathBuf, TextureDependencies);
@@ -248,6 +251,7 @@ struct HakEditor {
     cut_key_was_down: bool,
     paste_key_was_down: bool,
     compact_mode: bool,
+    resource_column_widths: [f32; 3],
     appearance: Appearance,
     recent_archives: Vec<PathBuf>,
     nwn_installation: Option<PathBuf>,
@@ -627,6 +631,11 @@ impl HakEditor {
             .storage
             .and_then(|storage| eframe::get_value(storage, "compact_mode"))
             .unwrap_or(false);
+        let resource_column_widths = cc
+            .storage
+            .and_then(|storage| eframe::get_value::<[f32; 3]>(storage, "resource_column_widths"))
+            .filter(|widths| resource_column_widths_are_valid(*widths))
+            .unwrap_or(DEFAULT_RESOURCE_COLUMN_WIDTHS);
         let legacy_dark_mode = cc
             .storage
             .and_then(|storage| eframe::get_value(storage, "dark_mode"))
@@ -705,6 +714,7 @@ impl HakEditor {
             cut_key_was_down: false,
             paste_key_was_down: false,
             compact_mode,
+            resource_column_widths,
             appearance,
             recent_archives,
             nwn_installation,
@@ -2676,6 +2686,11 @@ impl HakEditor {
 impl eframe::App for HakEditor {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "compact_mode", &self.compact_mode);
+        eframe::set_value(
+            storage,
+            "resource_column_widths",
+            &self.resource_column_widths,
+        );
         eframe::set_value(storage, "appearance", &self.appearance.storage_value());
         let recent_archives = self
             .recent_archives
@@ -3954,52 +3969,54 @@ impl eframe::App for HakEditor {
                 let mut request_export = false;
                 let mut request_model_export = None;
                 let mut request_drag = None;
-                let type_column_width = 100.0;
-                let size_column_width = 100.0;
-                let name_column_width = (ui.available_width()
-                    - type_column_width
-                    - size_column_width
-                    - ui.spacing().item_spacing.x * 2.0)
-                    .max(100.0);
+                let [name_column_width, type_column_width, size_column_width] =
+                    self.resource_column_widths;
+                let mut column_header_rects = [egui::Rect::NOTHING; 3];
                 egui::Grid::new("entries_header")
-                    .min_col_width(100.0)
+                    .min_col_width(0.0)
                     .show(ui, |ui| {
-                        if sort_button(
+                        let response = sort_button(
                             ui,
                             "Name",
                             name_column_width,
                             SortColumn::Name,
                             self.sort_column,
                             self.sort_ascending,
-                        ) {
+                        );
+                        column_header_rects[0] = response.rect;
+                        if response.clicked() {
                             set_sort(
                                 &mut self.sort_column,
                                 &mut self.sort_ascending,
                                 SortColumn::Name,
                             );
                         }
-                        if sort_button(
+                        let response = sort_button(
                             ui,
                             "Type",
                             type_column_width,
                             SortColumn::Type,
                             self.sort_column,
                             self.sort_ascending,
-                        ) {
+                        );
+                        column_header_rects[1] = response.rect;
+                        if response.clicked() {
                             set_sort(
                                 &mut self.sort_column,
                                 &mut self.sort_ascending,
                                 SortColumn::Type,
                             );
                         }
-                        if sort_button(
+                        let response = sort_button(
                             ui,
                             "Size",
                             size_column_width,
                             SortColumn::Size,
                             self.sort_column,
                             self.sort_ascending,
-                        ) {
+                        );
+                        column_header_rects[2] = response.rect;
+                        if response.clicked() {
                             set_sort(
                                 &mut self.sort_column,
                                 &mut self.sort_ascending,
@@ -4008,6 +4025,22 @@ impl eframe::App for HakEditor {
                         }
                         ui.end_row();
                     });
+                for column in 0..3 {
+                    let resize_response = resource_column_resize_handle(
+                        ui,
+                        column_header_rects[column],
+                        column,
+                        &mut self.resource_column_widths[column],
+                    );
+                    if resize_response.double_clicked() {
+                        self.resource_column_widths[column] = resource_column_auto_width(
+                            ui,
+                            a,
+                            &visible_indices,
+                            column,
+                        );
+                    }
+                }
                 let row_height = ui.spacing().interact_size.y;
                 let resource_scroll_id = ui.make_persistent_id(("resource_entries", self.active_tab));
                 let requested_scroll_offset = if reset_resource_scroll {
@@ -4045,7 +4078,7 @@ impl eframe::App for HakEditor {
                     |ui, row_range| {
                         egui::Grid::new("entries")
                             .striped(true)
-                            .min_col_width(100.0)
+                            .min_col_width(0.0)
                             .show(ui, |ui| {
                                 for row in row_range {
                                     let index = visible_indices[row];
@@ -4169,9 +4202,18 @@ impl eframe::App for HakEditor {
                                             ui.close();
                                         }
                                     });
-                                    ui.label(ext.to_ascii_uppercase());
-                                    ui.label(
-                                        entry.size().map(human_size).unwrap_or_else(|_| "?".into()),
+                                    ui.add_sized(
+                                        [type_column_width, row_height],
+                                        egui::Label::new(ext.to_ascii_uppercase()),
+                                    );
+                                    ui.add_sized(
+                                        [size_column_width, row_height],
+                                        egui::Label::new(
+                                            entry
+                                                .size()
+                                                .map(human_size)
+                                                .unwrap_or_else(|_| "?".into()),
+                                        ),
                                     );
                                     ui.end_row();
                                 }
@@ -6109,6 +6151,98 @@ fn requested_virtualized_scroll_offset(
         .then_some((row_top - (viewport_height - row_height) * 0.5).max(0.0))
 }
 
+fn resource_column_widths_are_valid(widths: [f32; 3]) -> bool {
+    widths.iter().enumerate().all(|(index, width)| {
+        width.is_finite()
+            && *width >= MIN_RESOURCE_COLUMN_WIDTHS[index]
+            && *width <= MAX_RESOURCE_COLUMN_WIDTHS[index]
+    })
+}
+
+fn resource_column_resize_handle(
+    ui: &mut egui::Ui,
+    header_rect: egui::Rect,
+    column: usize,
+    width: &mut f32,
+) -> egui::Response {
+    let divider_x = header_rect.right();
+    let line_rect = egui::Rect::from_x_y_ranges(
+        (divider_x - ui.style().interaction.resize_grab_radius_side)
+            ..=(divider_x + ui.style().interaction.resize_grab_radius_side),
+        header_rect.y_range(),
+    );
+    let response = ui.interact(
+        line_rect,
+        ui.make_persistent_id(("resource_column_resize", column)),
+        egui::Sense::click_and_drag(),
+    );
+    if response.dragged()
+        && let Some(pointer) = ui.ctx().pointer_latest_pos()
+    {
+        *width = (*width + pointer.x - divider_x).clamp(
+            MIN_RESOURCE_COLUMN_WIDTHS[column],
+            MAX_RESOURCE_COLUMN_WIDTHS[column],
+        );
+    }
+    let resizing = response.hovered() || response.dragged();
+    if resizing {
+        ui.set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    let stroke = if response.dragged() {
+        ui.style().visuals.widgets.active.bg_stroke
+    } else if resizing {
+        ui.style().visuals.widgets.hovered.bg_stroke
+    } else {
+        ui.style().visuals.widgets.noninteractive.bg_stroke
+    };
+    ui.painter().line_segment(
+        [
+            egui::pos2(divider_x, header_rect.top()),
+            egui::pos2(divider_x, header_rect.bottom()),
+        ],
+        stroke,
+    );
+    response
+}
+
+fn resource_column_auto_width(
+    ui: &egui::Ui,
+    archive: &Archive,
+    visible_indices: &[usize],
+    column: usize,
+) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let text_width = |text: String| {
+        ui.painter()
+            .layout_no_wrap(text, font.clone(), color)
+            .size()
+            .x
+    };
+    let header = match column {
+        0 => "Name ^".to_owned(),
+        1 => "Type".to_owned(),
+        2 => "Size".to_owned(),
+        _ => unreachable!("resource column index is always valid"),
+    };
+    let widest = visible_indices
+        .iter()
+        .fold(text_width(header), |widest, index| {
+            let entry = &archive.entries[*index];
+            let text = match column {
+                0 => entry.filename(),
+                1 => entry.extension().to_ascii_uppercase(),
+                2 => entry.size().map(human_size).unwrap_or_else(|_| "?".into()),
+                _ => unreachable!("resource column index is always valid"),
+            };
+            widest.max(text_width(text))
+        });
+    (widest + 24.0).clamp(
+        MIN_RESOURCE_COLUMN_WIDTHS[column],
+        MAX_RESOURCE_COLUMN_WIDTHS[column],
+    )
+}
+
 fn sort_button(
     ui: &mut egui::Ui,
     label: &str,
@@ -6116,7 +6250,7 @@ fn sort_button(
     column: SortColumn,
     current: SortColumn,
     ascending: bool,
-) -> bool {
+) -> egui::Response {
     let arrow = if column == current {
         if ascending { " ^" } else { " v" }
     } else {
@@ -6126,7 +6260,6 @@ fn sort_button(
         [width, ui.spacing().interact_size.y],
         egui::Button::new(format!("{label}{arrow}")),
     )
-    .clicked()
 }
 
 fn set_sort(current: &mut SortColumn, ascending: &mut bool, requested: SortColumn) {

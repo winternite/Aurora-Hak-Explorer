@@ -11,7 +11,7 @@ mkdir -p "$root/build"
 package="$(mktemp -d "$root/build/Linux-${version}.XXXXXX")"
 trap 'find "$package" -depth -delete' EXIT
 
-install -Dm755 "$appimage" "$package/Aurora-Hak-Explorer-${version}-x86_64.AppImage"
+install -Dm755 "$appimage" "$package/Aurora-Hak-Explorer.AppImage"
 install -Dm644 "$root/CHANGELOG.md" "$package/CHANGELOG.md"
 
 rm -f "$output"

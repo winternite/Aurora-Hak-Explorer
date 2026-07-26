@@ -2,6 +2,12 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.5 — 2026-07-26
+
+- Make Resources table column widths adjustable, remembered across launches,
+  and auto-fit on a double-click of their dividers.
+- Keep resource Type and Size values aligned with their column headers.
+
 ## 1.3.4 — 2026-07-25
 
 - Make the file, size, and name columns resizable.
