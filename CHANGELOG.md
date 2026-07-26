@@ -2,6 +2,18 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.6 — 2026-07-26
+
+- Rework the model viewport with reliable fit/reset framing, orbit, pan,
+  cursor-centered zoom, keyboard controls, and responsive compact layouts.
+- Center and scale models from their drawable geometry, ignoring malformed,
+  degenerate, and unused outlier data that previously distorted previews.
+- Improve model readability with stable lighting, fallback materials, a
+  model-space ground grid, clearer empty/error/limit states, and accessible
+  control descriptions.
+- Cache and batch rendered model geometry, bound malformed-face work, and use
+  a reduced interaction budget to keep large-model navigation responsive.
+
 ## 1.3.5 — 2026-07-26
 
 - Make Resources table column widths adjustable, remembered across launches,

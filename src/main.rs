@@ -4094,10 +4094,10 @@ impl eframe::App for HakEditor {
                         }
                         ui.end_row();
                     });
-                for column in 0..3 {
+                for (column, header_rect) in column_header_rects.into_iter().enumerate() {
                     let resize_response = resource_column_resize_handle(
                         ui,
-                        column_header_rects[column],
+                        header_rect,
                         column,
                         &mut self.resource_column_widths[column],
                     );
