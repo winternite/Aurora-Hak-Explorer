@@ -21,8 +21,6 @@ pub struct Scene {
     pub meshes: Vec<SceneMesh>,
     pub vertex_count: usize,
     pub face_count: usize,
-    pub bounds_min: [f32; 3],
-    pub bounds_max: [f32; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -253,8 +251,6 @@ impl Document {
         let mut meshes = Vec::new();
         let mut vertex_count = 0usize;
         let mut face_count = 0usize;
-        let mut bounds_min = [f32::INFINITY; 3];
-        let mut bounds_max = [f32::NEG_INFINITY; 3];
         for (index, node) in self.nodes.iter().enumerate() {
             if node.vertices.is_empty() || node.faces.is_empty() || node.render == 0 {
                 continue;
@@ -272,12 +268,6 @@ impl Document {
                 .copied()
                 .map(|normal| transform.apply_normal(normal))
                 .collect();
-            for vertex in &vertices {
-                for axis in 0..3 {
-                    bounds_min[axis] = bounds_min[axis].min(vertex[axis]);
-                    bounds_max[axis] = bounds_max[axis].max(vertex[axis]);
-                }
-            }
             let faces: Vec<[u32; 3]> = node.faces.iter().map(|face| face.vertices).collect();
             let texture_faces = node
                 .faces
@@ -307,8 +297,6 @@ impl Document {
             meshes,
             vertex_count,
             face_count,
-            bounds_min,
-            bounds_max,
         })
     }
 

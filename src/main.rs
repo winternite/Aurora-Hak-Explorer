@@ -39,6 +39,8 @@ const MAX_RECENT_ARCHIVES: usize = 8;
 const MAX_INTERNAL_DRAG_ORIGINS: usize = 16;
 const MAX_MODEL_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MODEL_RENDER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MODEL_VIEWPORT_FACES: usize = 100_000;
+const MAX_INTERACTIVE_MODEL_VIEWPORT_FACES: usize = 25_000;
 const MAX_EXTRACTED_MODEL_STRINGS: usize = 2_000;
 const IMPORT_MIN_FILES_PER_FRAME: usize = 256;
 const IMPORT_MAX_FILES_PER_FRAME: usize = 4096;
@@ -260,9 +262,8 @@ struct HakEditor {
     image_preview: Option<ImagePreviewCache>,
     model_preview: Option<ModelPreviewCache>,
     model_view: ModelView,
-    model_yaw: f32,
-    model_pitch: f32,
-    model_zoom: f32,
+    model_camera: ModelCamera,
+    model_viewport_render: Option<ModelViewportRenderCache>,
     texture_dependency_directory: Option<PathBuf>,
     texture_dependencies: TextureDependencies,
     texture_dependency_receiver: Option<mpsc::Receiver<TextureDependencyResult>>,
@@ -295,12 +296,31 @@ struct ModelPreviewCache {
     result: Result<ModelPreview, String>,
     scene: Result<mdl::Scene, String>,
     textures: BTreeMap<String, ModelTexture>,
+    framing: Option<ModelFraming>,
 }
 
 #[derive(Clone)]
 struct ModelTexture {
     handle: egui::TextureHandle,
     flip_vertical: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModelFraming {
+    bounds_min: [f32; 3],
+    bounds_max: [f32; 3],
+    center: [f32; 3],
+    radius: f32,
+    limited: bool,
+    drawable: bool,
+}
+
+struct ModelViewportRenderCache {
+    model_key: String,
+    camera: ModelCamera,
+    rect: egui::Rect,
+    face_budget: usize,
+    shapes: Vec<egui::Shape>,
 }
 
 enum ModelPreview {
@@ -323,6 +343,31 @@ enum ModelView {
     Model,
     Source,
     Strings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ModelCamera {
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    pan: egui::Vec2,
+}
+
+impl Default for ModelCamera {
+    fn default() -> Self {
+        Self {
+            yaw: -0.65,
+            pitch: 0.35,
+            zoom: 1.0,
+            pan: egui::Vec2::ZERO,
+        }
+    }
+}
+
+impl ModelCamera {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -723,9 +768,8 @@ impl HakEditor {
             image_preview: None,
             model_preview: None,
             model_view: ModelView::Model,
-            model_yaw: -0.65,
-            model_pitch: 0.35,
-            model_zoom: 1.0,
+            model_camera: ModelCamera::default(),
+            model_viewport_render: None,
             texture_dependency_directory: None,
             texture_dependencies: BTreeMap::new(),
             texture_dependency_receiver: None,
@@ -1146,6 +1190,11 @@ impl HakEditor {
             .as_ref()
             .is_none_or(|cache| cache.key != key)
         {
+            // Camera state belongs to the displayed model. Carrying a large
+            // zoom or pan offset to the next selection can make it appear
+            // empty even when its geometry parsed correctly.
+            self.model_camera.reset();
+            self.model_viewport_render = None;
             let bytes = entry
                 .read_prefix(size.min(MAX_MODEL_RENDER_BYTES))
                 .map_err(|error| format!("Could not read model: {error}"));
@@ -1170,11 +1219,16 @@ impl HakEditor {
                 .as_ref()
                 .map(|scene| self.load_model_textures(ui.ctx(), scene, &key))
                 .unwrap_or_default();
+            let framing = scene
+                .as_ref()
+                .ok()
+                .map(|scene| model_framing(scene, MAX_MODEL_VIEWPORT_FACES));
             self.model_preview = Some(ModelPreviewCache {
                 key,
                 result,
                 scene,
                 textures,
+                framing,
             });
         }
 
@@ -1201,11 +1255,12 @@ impl HakEditor {
                     ui.add_space(4.0);
                     show_model_scene(
                         ui,
+                        &cache.key,
                         &cache.scene,
                         &cache.textures,
-                        &mut self.model_yaw,
-                        &mut self.model_pitch,
-                        &mut self.model_zoom,
+                        cache.framing,
+                        &mut self.model_camera,
+                        &mut self.model_viewport_render,
                     );
                 } else {
                     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
@@ -1265,11 +1320,12 @@ impl HakEditor {
                         ui.add_space(4.0);
                         show_model_scene(
                             ui,
+                            &cache.key,
                             &cache.scene,
                             &cache.textures,
-                            &mut self.model_yaw,
-                            &mut self.model_pitch,
-                            &mut self.model_zoom,
+                            cache.framing,
+                            &mut self.model_camera,
+                            &mut self.model_viewport_render,
                         );
                     }
                     ModelView::Strings => {
@@ -3727,112 +3783,125 @@ impl eframe::App for HakEditor {
                 .default_size(370.0)
                 .resizable(true)
                 .show(ui, |ui| {
-                    ui.heading("Details");
-                    ui.separator();
-                    if let Some(entry) = &selected_entry {
-                        let entry_size = entry.size().unwrap_or(0);
-                        let extension = entry.extension();
-                        let tileset_name = if extension == "set" {
-                            entry
-                                .read_prefix(256 * 1024)
-                                .ok()
-                                .and_then(|bytes| tileset_unlocalized_name(&bytes))
-                        } else {
-                            None
-                        };
-                        let title = tileset_name.map_or_else(
-                            || entry.filename(),
-                            |name| format!("{} — {name}", entry.filename()),
-                        );
-                        ui.heading(title);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("Type: {}", entry.extension().to_ascii_uppercase()));
+                    egui::ScrollArea::vertical()
+                        .id_salt("details_panel")
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.heading("Details");
                             ui.separator();
-                            ui.label(format!(
-                                "Size: {}",
-                                if entry_size == 0 {
-                                    "?".into()
+                            if let Some(entry) = &selected_entry {
+                                let entry_size = entry.size().unwrap_or(0);
+                                let extension = entry.extension();
+                                let tileset_name = if extension == "set" {
+                                    entry
+                                        .read_prefix(256 * 1024)
+                                        .ok()
+                                        .and_then(|bytes| tileset_unlocalized_name(&bytes))
                                 } else {
-                                    human_size(entry_size)
-                                }
-                            ));
-                            ui.separator();
-                            ui.label(format!("Type ID: 0x{:04x}", entry.type_id));
-                        });
-                        ui.add_space(8.0);
-                        ui.group(|ui| {
-                            ui.set_min_height(300.0);
-                            if is_previewable_image(&extension) {
-                                self.show_image_preview(ui, entry);
-                            } else if extension == "mdl" {
-                                if let Some(action) = self.show_model_preview(ui, entry) {
-                                    self.export_selected_models(action);
-                                }
-                            } else {
-                                match entry.read_prefix(256 * 1024) {
-                                    Ok(bytes) if extension == "2da" => show_2da_preview(ui, &bytes),
-                                    Ok(bytes) if extension == "bmu" => {
-                                        show_bmu_preview(ui, &bytes, entry_size)
-                                    }
-                                    Ok(bytes) if extension == "wav" => {
-                                        show_wav_resource_preview(ui, &bytes, entry_size)
-                                    }
-                                    Ok(bytes) if is_text_type(&extension) => {
-                                        let text = String::from_utf8_lossy(&bytes);
-                                        egui::ScrollArea::both().auto_shrink(false).show(
-                                            ui,
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(text).monospace(),
-                                                    )
-                                                    .selectable(true),
+                                    None
+                                };
+                                let title = tileset_name.map_or_else(
+                                    || entry.filename(),
+                                    |name| format!("{} — {name}", entry.filename()),
+                                );
+                                ui.heading(title);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(format!(
+                                        "Type: {}",
+                                        entry.extension().to_ascii_uppercase()
+                                    ));
+                                    ui.separator();
+                                    ui.label(format!(
+                                        "Size: {}",
+                                        if entry_size == 0 {
+                                            "?".into()
+                                        } else {
+                                            human_size(entry_size)
+                                        }
+                                    ));
+                                    ui.separator();
+                                    ui.label(format!("Type ID: 0x{:04x}", entry.type_id));
+                                });
+                                ui.add_space(8.0);
+                                ui.group(|ui| {
+                                    ui.set_min_height(300.0);
+                                    if is_previewable_image(&extension) {
+                                        self.show_image_preview(ui, entry);
+                                    } else if extension == "mdl" {
+                                        if let Some(action) = self.show_model_preview(ui, entry) {
+                                            self.export_selected_models(action);
+                                        }
+                                    } else {
+                                        match entry.read_prefix(256 * 1024) {
+                                            Ok(bytes) if extension == "2da" => {
+                                                show_2da_preview(ui, &bytes)
+                                            }
+                                            Ok(bytes) if extension == "bmu" => {
+                                                show_bmu_preview(ui, &bytes, entry_size)
+                                            }
+                                            Ok(bytes) if extension == "wav" => {
+                                                show_wav_resource_preview(ui, &bytes, entry_size)
+                                            }
+                                            Ok(bytes) if is_text_type(&extension) => {
+                                                let text = String::from_utf8_lossy(&bytes);
+                                                egui::ScrollArea::both().auto_shrink(false).show(
+                                                    ui,
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(text).monospace(),
+                                                            )
+                                                            .selectable(true),
+                                                        );
+                                                    },
                                                 );
-                                            },
-                                        );
-                                    }
-                                    Ok(bytes) => {
-                                        ui.vertical_centered(|ui| {
-                                            ui.add_space(90.0);
-                                            ui.heading("Binary resource");
-                                            ui.label(format!(
-                                                "{} bytes loaded for inspection",
-                                                bytes.len()
-                                            ));
-                                            ui.label(
+                                            }
+                                            Ok(bytes) => {
+                                                ui.vertical_centered(|ui| {
+                                                    ui.add_space(90.0);
+                                                    ui.heading("Binary resource");
+                                                    ui.label(format!(
+                                                        "{} bytes loaded for inspection",
+                                                        bytes.len()
+                                                    ));
+                                                    ui.label(
                                                 "Extract it to open it in a specialized editor.",
                                             );
-                                        });
+                                                });
+                                            }
+                                            Err(error) => {
+                                                ui.colored_label(
+                                                    Color32::LIGHT_RED,
+                                                    error.to_string(),
+                                                );
+                                            }
+                                        }
                                     }
-                                    Err(error) => {
-                                        ui.colored_label(Color32::LIGHT_RED, error.to_string());
+                                });
+                                ui.add_space(8.0);
+                                ui.group(|ui| {
+                                    ui.strong("Resource Actions");
+                                    ui.separator();
+                                    if ui.button("Extract this resource to disk").clicked() {
+                                        self.export_selected();
                                     }
-                                }
+                                    if ui
+                                        .add_enabled(
+                                            archive_editable,
+                                            egui::Button::new("Remove from archive"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.delete_selected();
+                                    }
+                                });
+                            } else {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(120.0);
+                                    ui.label("Select a resource to preview it");
+                                });
                             }
                         });
-                        ui.add_space(8.0);
-                        ui.group(|ui| {
-                            ui.strong("Resource Actions");
-                            ui.separator();
-                            if ui.button("Extract this resource to disk").clicked() {
-                                self.export_selected();
-                            }
-                            if ui
-                                .add_enabled(
-                                    archive_editable,
-                                    egui::Button::new("Remove from archive"),
-                                )
-                                .clicked()
-                            {
-                                self.delete_selected();
-                            }
-                        });
-                    } else {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(120.0);
-                            ui.label("Select a resource to preview it");
-                        });
-                    }
                 });
         }
 
@@ -6409,70 +6478,125 @@ fn dot3(left: [f32; 3], right: [f32; 3]) -> f32 {
 
 fn show_model_scene(
     ui: &mut egui::Ui,
+    model_key: &str,
     scene: &Result<mdl::Scene, String>,
     textures: &BTreeMap<String, ModelTexture>,
-    yaw: &mut f32,
-    pitch: &mut f32,
-    zoom: &mut f32,
+    framing: Option<ModelFraming>,
+    camera: &mut ModelCamera,
+    render_cache: &mut Option<ModelViewportRenderCache>,
 ) {
     let scene = match scene {
         Ok(scene) => scene,
         Err(error) => {
             ui.vertical_centered(|ui| {
-                ui.add_space(80.0);
+                ui.add_space(48.0);
+                ui.strong("Preview unavailable");
                 ui.colored_label(Color32::LIGHT_RED, error);
             });
             return;
         }
     };
+
+    ui.horizontal(|ui| {
+        if ui.button("Fit view").clicked() {
+            camera.reset();
+        }
+        if ui.button("−").on_hover_text("Zoom out").clicked() {
+            zoom_model_camera_at(camera, 1.0 / 1.2, egui::Vec2::ZERO);
+        }
+        if ui.button("+").on_hover_text("Zoom in").clicked() {
+            zoom_model_camera_at(camera, 1.2, egui::Vec2::ZERO);
+        }
+        ui.weak(format!("{:.0}%", camera.zoom * 100.0));
+    });
+
+    let available_width = ui.available_width().max(0.0);
     let desired = egui::vec2(
-        ui.available_width().max(160.0),
-        ui.available_height().max(300.0),
+        available_width,
+        model_viewport_height(available_width, ui.available_height()),
     );
     let (response, painter) = ui.allocate_painter(desired, egui::Sense::click_and_drag());
-    let rect = response.rect.shrink(8.0);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Other,
+            true,
+            "3D model preview. Drag or use arrow keys to rotate. Shift-drag, middle-drag, right-drag, or Shift+arrow keys to pan. Scroll or use plus and minus to zoom. Double-click, R, or 0 to fit.",
+        )
+    });
+    let rect = response.rect.shrink(4.0);
+    let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 20, 23));
-    painter.rect_stroke(
-        rect,
-        4.0,
-        egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
-        egui::StrokeKind::Inside,
-    );
-    draw_model_viewport_grid(&painter, rect);
+    if response.clicked() {
+        response.request_focus();
+    }
     if response.double_clicked_by(egui::PointerButton::Primary) {
-        reset_model_view(yaw, pitch, zoom);
-    } else if response.dragged_by(egui::PointerButton::Primary) {
-        let delta = ui.ctx().input(|input| input.pointer.delta());
-        *yaw += delta.x * 0.012;
-        *pitch = (*pitch + delta.y * 0.012).clamp(-1.5, 1.5);
+        camera.reset();
+    } else if response.dragged() {
+        let pan_requested = response.dragged_by(egui::PointerButton::Middle)
+            || response.dragged_by(egui::PointerButton::Secondary)
+            || (response.dragged_by(egui::PointerButton::Primary)
+                && ui.ctx().input(|input| input.modifiers.shift));
+        let delta = response.drag_delta();
+        if pan_requested {
+            camera.pan += delta;
+            camera.pan.x = camera.pan.x.clamp(-rect.width() * 0.9, rect.width() * 0.9);
+            camera.pan.y = camera
+                .pan
+                .y
+                .clamp(-rect.height() * 0.9, rect.height() * 0.9);
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            camera.yaw += delta.x * 0.012;
+            camera.pitch = (camera.pitch + delta.y * 0.012).clamp(-1.5, 1.5);
+        }
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if response.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
     }
     if response.hovered() {
         let scroll = ui.ctx().input(|input| input.smooth_scroll_delta.y);
-        if scroll != 0.0 {
-            *zoom = (*zoom * (scroll * 0.0025).exp()).clamp(0.15, 8.0);
+        if scroll != 0.0
+            && let Some(pointer) = response.hover_pos()
+        {
+            zoom_model_camera_at(camera, (scroll * 0.0025).exp(), pointer - rect.center());
         }
     }
-    let center = [
-        (scene.bounds_min[0] + scene.bounds_max[0]) * 0.5,
-        (scene.bounds_min[1] + scene.bounds_max[1]) * 0.5,
-        (scene.bounds_min[2] + scene.bounds_max[2]) * 0.5,
-    ];
+    if response.has_focus() {
+        apply_model_keyboard_input(ui.ctx(), camera, rect);
+    }
+    let Some(framing) = framing else {
+        return;
+    };
+    if !framing.drawable {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "No drawable triangles in this model",
+            egui::FontId::proportional(13.0),
+            ui.visuals().weak_text_color(),
+        );
+        if framing.limited {
+            painter.text(
+                rect.right_top() + egui::vec2(-8.0, 8.0),
+                egui::Align2::RIGHT_TOP,
+                format!("Preview limited to first {MAX_MODEL_VIEWPORT_FACES} faces"),
+                egui::FontId::proportional(11.0),
+                Color32::from_rgb(220, 174, 90),
+            );
+        }
+        draw_model_viewport_border(&painter, rect);
+        return;
+    }
+    let bounds_min = framing.bounds_min;
+    let bounds_max = framing.bounds_max;
+    let center = framing.center;
     let extent = (0..3)
-        .map(|axis| scene.bounds_max[axis] - scene.bounds_min[axis])
+        .map(|axis| bounds_max[axis] - bounds_min[axis])
         .fold(0.0_f32, f32::max)
         .max(1.0e-4);
-    let scale = rect.width().min(rect.height()) * 0.72 / extent * *zoom;
-    let (sin_yaw, cos_yaw) = yaw.sin_cos();
-    let (sin_pitch, cos_pitch) = pitch.sin_cos();
-    let rotate = |point: [f32; 3]| {
-        let point = [
-            point[0] - center[0],
-            point[1] - center[1],
-            point[2] - center[2],
-        ];
+    let scale = model_viewport_scale(rect, framing.radius, camera.zoom);
+    let (sin_yaw, cos_yaw) = camera.yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = camera.pitch.sin_cos();
+    let rotate_direction = |point: [f32; 3]| {
         let x = cos_yaw * point[0] - sin_yaw * point[1];
         let y = sin_yaw * point[0] + cos_yaw * point[1];
         [
@@ -6481,211 +6605,472 @@ fn show_model_scene(
             sin_pitch * point[2] + cos_pitch * y,
         ]
     };
-    struct DrawFace {
-        points: [egui::Pos2; 3],
-        depth: f32,
-        color: Color32,
-        vertex_colors: [Color32; 3],
-        texture: Option<(egui::TextureId, [egui::Pos2; 3])>,
-    }
-    let mut draw_faces = Vec::with_capacity(scene.face_count.min(300_000));
-    let light = [0.35_f32, -0.45, 0.82];
-    for mesh in &scene.meshes {
-        let rotated: Vec<[f32; 3]> = mesh.vertices.iter().copied().map(rotate).collect();
-        let rotated_normals: Vec<[f32; 3]> = mesh
-            .normals
-            .iter()
-            .map(|normal| {
-                let x = cos_yaw * normal[0] - sin_yaw * normal[1];
-                let y = sin_yaw * normal[0] + cos_yaw * normal[1];
-                [
-                    x,
-                    cos_pitch * normal[2] - sin_pitch * y,
-                    sin_pitch * normal[2] + cos_pitch * y,
-                ]
-            })
-            .collect();
-        let texture = mesh
-            .texture_name
-            .as_deref()
-            .and_then(|name| {
-                name.rsplit_once('.')
-                    .map_or(Some(name), |(stem, _)| Some(stem))
-            })
-            .and_then(|name| textures.get(&name.to_ascii_lowercase()));
-        let texture = texture.or_else(|| textures.get(&scene.name.to_ascii_lowercase()));
-        for (face_index, face) in mesh.faces.iter().enumerate() {
-            if draw_faces.len() >= 300_000 {
-                break;
+    let rotate = |point: [f32; 3]| {
+        rotate_direction([
+            point[0] - center[0],
+            point[1] - center[1],
+            point[2] - center[2],
+        ])
+    };
+    let view_center = rect.center() + camera.pan;
+    let project = |point: [f32; 3]| {
+        egui::pos2(
+            view_center.x + point[0] * scale,
+            view_center.y - point[1] * scale,
+        )
+    };
+    draw_model_ground_grid(&painter, bounds_min, center, extent, rotate, project);
+    let face_budget = if response.dragged() {
+        MAX_INTERACTIVE_MODEL_VIEWPORT_FACES
+    } else {
+        MAX_MODEL_VIEWPORT_FACES
+    };
+    let cache_valid = render_cache.as_ref().is_some_and(|cache| {
+        model_render_cache_matches(cache, model_key, *camera, rect, face_budget)
+    });
+    if !cache_valid {
+        let shapes = {
+            struct DrawFace {
+                points: [egui::Pos2; 3],
+                depth: f32,
+                color: Color32,
+                vertex_colors: [Color32; 3],
+                texture: Option<(egui::TextureId, [egui::Pos2; 3])>,
             }
-            let Some(&a) = rotated.get(face[0] as usize) else {
-                continue;
-            };
-            let Some(&b) = rotated.get(face[1] as usize) else {
-                continue;
-            };
-            let Some(&c) = rotated.get(face[2] as usize) else {
-                continue;
-            };
-            let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-            let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-            let normal = [
-                ab[1] * ac[2] - ab[2] * ac[1],
-                ab[2] * ac[0] - ab[0] * ac[2],
-                ab[0] * ac[1] - ab[1] * ac[0],
-            ];
-            let length =
-                (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt();
-            let edge_squared = dot3(ab, ab).max(dot3(ac, ac)).max(dot3(
-                [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
-                [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
-            ));
-            // Bad or helper geometry occasionally contains almost zero-area
-            // triangles with extremely long edges. Their outlines appear as
-            // rays across the preview, so discard only these degenerates.
-            if !length.is_finite()
-                || length < 1.0e-8
-                || edge_squared > 0.0 && length / edge_squared < 1.0e-5
-            {
-                continue;
-            }
-            let illumination =
-                ((normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2]) / length)
-                    .abs()
-                    .mul_add(0.62, 0.32)
-                    .clamp(0.22, 1.0);
-            let color = visible_model_color(mesh.color, illumination);
-            let vertex_colors = face.map(|index| {
-                let vertex_illumination = rotated_normals
-                    .get(index as usize)
-                    .map(|normal| {
-                        dot3(*normal, light)
-                            .abs()
-                            .mul_add(0.68, 0.24)
-                            .clamp(0.12, 1.0)
+            let mut draw_faces = Vec::with_capacity(scene.face_count.min(face_budget));
+            let light = [0.35_f32, -0.45, 0.82];
+            let mut examined_faces = 0;
+            'meshes: for mesh in &scene.meshes {
+                if examined_faces >= face_budget {
+                    break;
+                }
+                let texture = mesh
+                    .texture_name
+                    .as_deref()
+                    .and_then(|name| {
+                        name.rsplit_once('.')
+                            .map_or(Some(name), |(stem, _)| Some(stem))
                     })
-                    .unwrap_or(illumination);
-                Color32::from_gray((vertex_illumination * 255.0) as u8)
-            });
-            let project = |point: [f32; 3]| {
-                egui::pos2(
-                    rect.center().x + point[0] * scale,
-                    rect.center().y - point[1] * scale,
-                )
-            };
-            let texture = texture.and_then(|texture| {
-                let indices = mesh.texture_faces.get(face_index)?;
-                let uv = indices.map(|index| {
-                    let value = mesh.texture_vertices.get(index as usize).copied()?;
-                    let vertical = if texture.flip_vertical {
-                        1.0 - value[1]
-                    } else {
-                        value[1]
+                    .and_then(|name| textures.get(&name.to_ascii_lowercase()));
+                let texture = texture.or_else(|| textures.get(&scene.name.to_ascii_lowercase()));
+                for (face_index, face) in mesh.faces.iter().enumerate() {
+                    if examined_faces >= face_budget {
+                        break 'meshes;
+                    }
+                    examined_faces += 1;
+                    let Some(&a) = mesh.vertices.get(face[0] as usize) else {
+                        continue;
                     };
-                    Some(egui::pos2(value[0], vertical))
-                });
-                Some((texture.handle.id(), [uv[0]?, uv[1]?, uv[2]?]))
-            });
-            draw_faces.push(DrawFace {
-                points: [project(a), project(b), project(c)],
-                depth: (a[2] + b[2] + c[2]) / 3.0,
-                color: if texture.is_some() {
-                    Color32::from_gray((illumination * 255.0) as u8)
-                } else {
-                    color
-                },
-                vertex_colors,
-                texture,
-            });
-        }
-    }
-    draw_faces.sort_by(|left, right| left.depth.total_cmp(&right.depth));
-    for face in draw_faces {
-        if let Some((texture, uv)) = face.texture {
-            let mut mesh = egui::Mesh::with_texture(texture);
-            for ((pos, uv), color) in face.points.into_iter().zip(uv).zip(face.vertex_colors) {
-                mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+                    let Some(&b) = mesh.vertices.get(face[1] as usize) else {
+                        continue;
+                    };
+                    let Some(&c) = mesh.vertices.get(face[2] as usize) else {
+                        continue;
+                    };
+                    let [a, b, c] = [a, b, c].map(rotate);
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let normal = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ];
+                    let length =
+                        (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2])
+                            .sqrt();
+                    let edge_squared = dot3(ab, ab).max(dot3(ac, ac)).max(dot3(
+                        [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
+                        [c[0] - b[0], c[1] - b[1], c[2] - b[2]],
+                    ));
+                    // Bad or helper geometry occasionally contains almost zero-area
+                    // triangles with extremely long edges. Their outlines appear as
+                    // rays across the preview, so discard only these degenerates.
+                    if !length.is_finite()
+                        || length < 1.0e-8
+                        || edge_squared > 0.0 && length / edge_squared < 1.0e-5
+                    {
+                        continue;
+                    }
+                    let illumination =
+                        ((normal[0] * light[0] + normal[1] * light[1] + normal[2] * light[2])
+                            / length)
+                            .abs()
+                            .mul_add(0.62, 0.32)
+                            .clamp(0.22, 1.0);
+                    let color = visible_model_color(mesh.color, illumination);
+                    let vertex_colors = face.map(|index| {
+                        let vertex_illumination = mesh
+                            .normals
+                            .get(index as usize)
+                            .map(|normal| {
+                                dot3(rotate_direction(*normal), light)
+                                    .abs()
+                                    .mul_add(0.68, 0.24)
+                                    .clamp(0.12, 1.0)
+                            })
+                            .unwrap_or(illumination);
+                        Color32::from_gray((vertex_illumination * 255.0) as u8)
+                    });
+                    let texture = texture.and_then(|texture| {
+                        let indices = mesh.texture_faces.get(face_index)?;
+                        let uv = indices.map(|index| {
+                            let value = mesh.texture_vertices.get(index as usize).copied()?;
+                            let vertical = if texture.flip_vertical {
+                                1.0 - value[1]
+                            } else {
+                                value[1]
+                            };
+                            Some(egui::pos2(value[0], vertical))
+                        });
+                        Some((texture.handle.id(), [uv[0]?, uv[1]?, uv[2]?]))
+                    });
+                    draw_faces.push(DrawFace {
+                        points: [project(a), project(b), project(c)],
+                        depth: (a[2] + b[2] + c[2]) / 3.0,
+                        color: if texture.is_some() {
+                            Color32::from_gray((illumination * 255.0) as u8)
+                        } else {
+                            color
+                        },
+                        vertex_colors,
+                        texture,
+                    });
+                }
             }
-            mesh.indices.extend_from_slice(&[0, 1, 2]);
-            painter.add(egui::Shape::mesh(mesh));
-        } else {
-            painter.add(egui::Shape::convex_polygon(
-                face.points.to_vec(),
-                face.color,
-                egui::Stroke::NONE,
-            ));
+            draw_faces.sort_by(|left, right| left.depth.total_cmp(&right.depth));
+            let mut shapes = Vec::new();
+            let mut batch: Option<egui::Mesh> = None;
+            for face in draw_faces {
+                let (texture, uv, colors) = if let Some((texture, uv)) = face.texture {
+                    (texture, uv, face.vertex_colors)
+                } else {
+                    (
+                        egui::TextureId::default(),
+                        [egui::epaint::WHITE_UV; 3],
+                        [face.color; 3],
+                    )
+                };
+                if batch
+                    .as_ref()
+                    .is_some_and(|mesh| mesh.texture_id != texture)
+                    && let Some(mesh) = batch.take()
+                {
+                    shapes.push(egui::Shape::mesh(mesh));
+                }
+                let mesh = batch.get_or_insert_with(|| egui::Mesh::with_texture(texture));
+                let first = mesh.vertices.len() as u32;
+                for ((pos, uv), color) in face.points.into_iter().zip(uv).zip(colors) {
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
+                }
+                mesh.indices
+                    .extend_from_slice(&[first, first + 1, first + 2]);
+            }
+            if let Some(mesh) = batch {
+                shapes.push(egui::Shape::mesh(mesh));
+            }
+            shapes
+        };
+        *render_cache = Some(ModelViewportRenderCache {
+            model_key: model_key.to_owned(),
+            camera: *camera,
+            rect,
+            face_budget,
+            shapes,
+        });
+    }
+    if let Some(cache) = render_cache {
+        painter.extend(cache.shapes.iter().cloned());
+    }
+    draw_model_viewport_border(&painter, rect);
+    if rect.height() >= 120.0 {
+        painter.text(
+            rect.left_top() + egui::vec2(8.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            format!(
+                "{} — {} vertices, {} faces",
+                scene.name, scene.vertex_count, scene.face_count
+            ),
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    if rect.height() >= 150.0 {
+        painter.text(
+            rect.left_bottom() + egui::vec2(8.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            if rect.width() >= 330.0 {
+                "Drag/arrows rotate • Shift+drag/arrows pan • Wheel/+/- zoom"
+            } else {
+                "Drag/keys rotate • Shift+drag/keys pan"
+            },
+            egui::FontId::proportional(11.0),
+            ui.visuals().weak_text_color(),
+        );
+    }
+    if framing.limited {
+        painter.text(
+            rect.right_top() + egui::vec2(-8.0, 8.0),
+            egui::Align2::RIGHT_TOP,
+            format!("Preview limited to first {MAX_MODEL_VIEWPORT_FACES} faces"),
+            egui::FontId::proportional(11.0),
+            Color32::from_rgb(220, 174, 90),
+        );
+    }
+}
+
+fn model_viewport_height(available_width: f32, available_height: f32) -> f32 {
+    let available_height = available_height.max(0.0);
+    let preferred = (available_width.max(0.0) * 0.82).clamp(180.0, 460.0);
+    preferred
+        .min((available_height - 110.0).max(96.0))
+        .min(available_height)
+}
+
+fn model_render_cache_matches(
+    cache: &ModelViewportRenderCache,
+    model_key: &str,
+    camera: ModelCamera,
+    rect: egui::Rect,
+    face_budget: usize,
+) -> bool {
+    cache.model_key == model_key
+        && cache.camera == camera
+        && cache.rect == rect
+        && cache.face_budget == face_budget
+}
+
+fn model_viewport_scale(rect: egui::Rect, radius: f32, zoom: f32) -> f32 {
+    rect.width().min(rect.height()) * 0.42 / radius.max(1.0e-4) * zoom
+}
+
+fn zoom_model_camera_at(camera: &mut ModelCamera, factor: f32, anchor: egui::Vec2) {
+    let old_zoom = camera.zoom;
+    camera.zoom = (camera.zoom * factor).clamp(0.15, 8.0);
+    let ratio = camera.zoom / old_zoom;
+    camera.pan = anchor - (anchor - camera.pan) * ratio;
+}
+
+fn apply_model_keyboard_input(ctx: &egui::Context, camera: &mut ModelCamera, rect: egui::Rect) {
+    for (key, delta) in [
+        (egui::Key::ArrowLeft, egui::vec2(-8.0, 0.0)),
+        (egui::Key::ArrowRight, egui::vec2(8.0, 0.0)),
+        (egui::Key::ArrowUp, egui::vec2(0.0, -8.0)),
+        (egui::Key::ArrowDown, egui::vec2(0.0, 8.0)),
+    ] {
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::SHIFT, key)) {
+            camera.pan += delta;
+            camera.pan.x = camera.pan.x.clamp(-rect.width() * 0.9, rect.width() * 0.9);
+            camera.pan.y = camera
+                .pan
+                .y
+                .clamp(-rect.height() * 0.9, rect.height() * 0.9);
         }
     }
-    painter.text(
-        rect.left_top() + egui::vec2(8.0, 8.0),
-        egui::Align2::LEFT_TOP,
-        format!(
-            "{} — {} vertices, {} faces",
-            scene.name, scene.vertex_count, scene.face_count
-        ),
-        egui::FontId::proportional(12.0),
-        ui.visuals().weak_text_color(),
-    );
-    painter.text(
-        rect.left_bottom() + egui::vec2(8.0, -8.0),
-        egui::Align2::LEFT_BOTTOM,
-        "Drag to rotate • Wheel to zoom • Double-click to reset",
-        egui::FontId::proportional(11.0),
-        ui.visuals().weak_text_color(),
+    for (key, delta) in [
+        (egui::Key::ArrowLeft, egui::vec2(-0.08, 0.0)),
+        (egui::Key::ArrowRight, egui::vec2(0.08, 0.0)),
+        (egui::Key::ArrowUp, egui::vec2(0.0, -0.08)),
+        (egui::Key::ArrowDown, egui::vec2(0.0, 0.08)),
+    ] {
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key)) {
+            camera.yaw += delta.x;
+            camera.pitch = (camera.pitch + delta.y).clamp(-1.5, 1.5);
+        }
+    }
+    if ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::NONE, egui::Key::Plus)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::Equals)
+            || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Plus)
+            || input.consume_key(egui::Modifiers::SHIFT, egui::Key::Equals)
+    }) {
+        zoom_model_camera_at(camera, 1.2, egui::Vec2::ZERO);
+    }
+    if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Minus)) {
+        zoom_model_camera_at(camera, 1.0 / 1.2, egui::Vec2::ZERO);
+    }
+    if ctx.input_mut(|input| {
+        input.consume_key(egui::Modifiers::NONE, egui::Key::R)
+            || input.consume_key(egui::Modifiers::NONE, egui::Key::Num0)
+    }) {
+        camera.reset();
+    }
+}
+
+#[cfg(test)]
+fn model_projected_bounds(
+    scene: &mdl::Scene,
+    framing: ModelFraming,
+    camera: ModelCamera,
+    rect: egui::Rect,
+    maximum_faces: usize,
+) -> Option<egui::Rect> {
+    let scale = model_viewport_scale(rect, framing.radius, camera.zoom);
+    let (sin_yaw, cos_yaw) = camera.yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = camera.pitch.sin_cos();
+    let view_center = rect.center() + camera.pan;
+    let mut minimum = egui::pos2(f32::INFINITY, f32::INFINITY);
+    let mut maximum = egui::pos2(f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut examined_faces = 0;
+    let mut found = false;
+    'meshes: for mesh in &scene.meshes {
+        for face in &mesh.faces {
+            if examined_faces >= maximum_faces {
+                break 'meshes;
+            }
+            examined_faces += 1;
+            let Some(&a) = mesh.vertices.get(face[0] as usize) else {
+                continue;
+            };
+            let Some(&b) = mesh.vertices.get(face[1] as usize) else {
+                continue;
+            };
+            let Some(&c) = mesh.vertices.get(face[2] as usize) else {
+                continue;
+            };
+            if !model_triangle_is_drawable(a, b, c) {
+                continue;
+            }
+            for point in [a, b, c] {
+                let point = [
+                    point[0] - framing.center[0],
+                    point[1] - framing.center[1],
+                    point[2] - framing.center[2],
+                ];
+                let x = cos_yaw * point[0] - sin_yaw * point[1];
+                let y = sin_yaw * point[0] + cos_yaw * point[1];
+                let projected = egui::pos2(
+                    view_center.x + x * scale,
+                    view_center.y - (cos_pitch * point[2] - sin_pitch * y) * scale,
+                );
+                minimum.x = minimum.x.min(projected.x);
+                minimum.y = minimum.y.min(projected.y);
+                maximum.x = maximum.x.max(projected.x);
+                maximum.y = maximum.y.max(projected.y);
+                found = true;
+            }
+        }
+    }
+    found.then(|| egui::Rect::from_min_max(minimum, maximum))
+}
+
+fn draw_model_viewport_border(painter: &egui::Painter, rect: egui::Rect) {
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(1.0, Color32::from_rgb(45, 53, 58)),
+        egui::StrokeKind::Inside,
     );
 }
 
-fn draw_model_viewport_grid(painter: &egui::Painter, rect: egui::Rect) {
-    const GRID_SPACING: f32 = 32.0;
-    let grid = egui::Stroke::new(1.0, Color32::from_rgb(24, 31, 36));
-    let axis = egui::Stroke::new(1.0, Color32::from_rgb(37, 52, 60));
-    let center = rect.center();
-    let mut x = center.x;
-    while x >= rect.left() {
-        painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            grid,
-        );
-        x -= GRID_SPACING;
+fn model_triangle_is_drawable(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> bool {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let normal = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    let area_twice = dot3(normal, normal).sqrt();
+    let bc = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
+    let edge_squared = dot3(ab, ab).max(dot3(ac, ac)).max(dot3(bc, bc));
+    area_twice.is_finite()
+        && area_twice >= 1.0e-8
+        && (edge_squared <= 0.0 || area_twice / edge_squared >= 1.0e-5)
+}
+
+fn model_framing(scene: &mdl::Scene, maximum_faces: usize) -> ModelFraming {
+    let mut minimum = [f32::INFINITY; 3];
+    let mut maximum = [f32::NEG_INFINITY; 3];
+    let mut points = Vec::new();
+    let mut examined_faces = 0;
+    'meshes: for mesh in &scene.meshes {
+        for face in &mesh.faces {
+            if examined_faces >= maximum_faces {
+                break 'meshes;
+            }
+            examined_faces += 1;
+            let Some(&a) = mesh.vertices.get(face[0] as usize) else {
+                continue;
+            };
+            let Some(&b) = mesh.vertices.get(face[1] as usize) else {
+                continue;
+            };
+            let Some(&c) = mesh.vertices.get(face[2] as usize) else {
+                continue;
+            };
+            if !model_triangle_is_drawable(a, b, c) {
+                continue;
+            }
+            for point in [a, b, c] {
+                points.push(point);
+                for axis in 0..3 {
+                    minimum[axis] = minimum[axis].min(point[axis]);
+                    maximum[axis] = maximum[axis].max(point[axis]);
+                }
+            }
+        }
     }
-    let mut x = center.x + GRID_SPACING;
-    while x <= rect.right() {
-        painter.line_segment(
-            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            grid,
-        );
-        x += GRID_SPACING;
+    if points.is_empty() {
+        return ModelFraming {
+            bounds_min: [0.0; 3],
+            bounds_max: [0.0; 3],
+            center: [0.0; 3],
+            radius: 1.0,
+            limited: examined_faces < scene.face_count,
+            drawable: false,
+        };
     }
-    let mut y = center.y;
-    while y >= rect.top() {
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            grid,
-        );
-        y -= GRID_SPACING;
+    let center = [
+        (minimum[0] + maximum[0]) * 0.5,
+        (minimum[1] + maximum[1]) * 0.5,
+        (minimum[2] + maximum[2]) * 0.5,
+    ];
+    let radius = points
+        .into_iter()
+        .map(|point| {
+            let distance = [
+                point[0] - center[0],
+                point[1] - center[1],
+                point[2] - center[2],
+            ];
+            dot3(distance, distance)
+        })
+        .fold(0.0_f32, f32::max)
+        .sqrt()
+        .max(1.0e-4);
+    ModelFraming {
+        bounds_min: minimum,
+        bounds_max: maximum,
+        center,
+        radius,
+        limited: examined_faces < scene.face_count,
+        drawable: true,
     }
-    let mut y = center.y + GRID_SPACING;
-    while y <= rect.bottom() {
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            grid,
-        );
-        y += GRID_SPACING;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_model_ground_grid(
+    painter: &egui::Painter,
+    bounds_min: [f32; 3],
+    center: [f32; 3],
+    extent: f32,
+    rotate: impl Fn([f32; 3]) -> [f32; 3],
+    project: impl Fn([f32; 3]) -> egui::Pos2,
+) {
+    let grid = egui::Stroke::new(1.0, Color32::from_rgb(25, 32, 37));
+    let axis = egui::Stroke::new(1.0, Color32::from_rgb(42, 57, 64));
+    let half_size = extent * 0.75;
+    let ground = bounds_min[2];
+    for index in -6..=6 {
+        let offset = half_size * index as f32 / 6.0;
+        let x_start = rotate([center[0] + offset, center[1] - half_size, ground]);
+        let x_end = rotate([center[0] + offset, center[1] + half_size, ground]);
+        let y_start = rotate([center[0] - half_size, center[1] + offset, ground]);
+        let y_end = rotate([center[0] + half_size, center[1] + offset, ground]);
+        let stroke = if index == 0 { axis } else { grid };
+        painter.line_segment([project(x_start), project(x_end)], stroke);
+        painter.line_segment([project(y_start), project(y_end)], stroke);
     }
-    painter.line_segment(
-        [
-            egui::pos2(center.x, rect.top()),
-            egui::pos2(center.x, rect.bottom()),
-        ],
-        axis,
-    );
-    painter.line_segment(
-        [
-            egui::pos2(rect.left(), center.y),
-            egui::pos2(rect.right(), center.y),
-        ],
-        axis,
-    );
 }
 
 fn visible_model_color(material: [f32; 3], illumination: f32) -> Color32 {
@@ -6701,12 +7086,6 @@ fn visible_model_color(material: [f32; 3], illumination: f32) -> Color32 {
         ((material[2] + (fallback[2] - material[2]) * fallback_weight) * illumination * 255.0)
             as u8,
     )
-}
-
-fn reset_model_view(yaw: &mut f32, pitch: &mut f32, zoom: &mut f32) {
-    *yaw = -0.65;
-    *pitch = 0.35;
-    *zoom = 1.0;
 }
 
 fn decode_model_preview(bytes: &[u8], total_size: u64) -> Result<ModelPreview, String> {
@@ -8115,9 +8494,200 @@ mod clipboard_tests {
 
     #[test]
     fn reset_model_view_restores_the_default_camera() {
-        let (mut yaw, mut pitch, mut zoom) = (1.0, -1.0, 4.0);
-        reset_model_view(&mut yaw, &mut pitch, &mut zoom);
-        assert_eq!((yaw, pitch, zoom), (-0.65, 0.35, 1.0));
+        let mut camera = ModelCamera {
+            yaw: 1.0,
+            pitch: -1.0,
+            zoom: 4.0,
+            pan: egui::vec2(80.0, -40.0),
+        };
+        camera.reset();
+        assert_eq!(camera, ModelCamera::default());
+        assert_eq!(
+            (camera.yaw, camera.pitch, camera.zoom, camera.pan),
+            (-0.65, 0.35, 1.0, egui::Vec2::ZERO)
+        );
+    }
+
+    #[test]
+    fn model_framing_ignores_unused_and_degenerate_outliers() {
+        let scene = mdl::Scene {
+            name: "outlier".into(),
+            meshes: vec![mdl::SceneMesh {
+                vertices: vec![
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [10_000.0, 0.0, 0.0],
+                    [20_000.0, 0.0, 0.0],
+                ],
+                normals: Vec::new(),
+                faces: vec![[0, 1, 2], [0, 3, 4]],
+                texture_vertices: Vec::new(),
+                texture_faces: Vec::new(),
+                texture_name: None,
+                color: [1.0; 3],
+            }],
+            vertex_count: 5,
+            face_count: 2,
+        };
+
+        let framing = model_framing(&scene, 100);
+        assert!(framing.drawable);
+        assert!(!framing.limited);
+        assert_eq!(framing.bounds_min, [0.0, 0.0, 0.0]);
+        assert_eq!(framing.bounds_max, [1.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn malformed_faces_consume_the_viewport_work_budget() {
+        let scene = mdl::Scene {
+            name: "malformed".into(),
+            meshes: vec![mdl::SceneMesh {
+                vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+                normals: Vec::new(),
+                faces: vec![[99, 99, 99], [99, 99, 99], [0, 1, 2]],
+                texture_vertices: Vec::new(),
+                texture_faces: Vec::new(),
+                texture_name: None,
+                color: [1.0; 3],
+            }],
+            vertex_count: 3,
+            face_count: 3,
+        };
+
+        let capped = model_framing(&scene, 2);
+        assert!(!capped.drawable);
+        assert!(capped.limited);
+        assert!(model_framing(&scene, 3).drawable);
+    }
+
+    #[test]
+    fn fitted_model_stays_inside_the_viewport_at_all_orientations() {
+        let vertices = vec![
+            [-1.0, -1.0, -1.0],
+            [1.0, -1.0, -1.0],
+            [1.0, 1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+            [1.0, -1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [-1.0, 1.0, 1.0],
+        ];
+        let faces = vec![
+            [0, 1, 2],
+            [0, 2, 3],
+            [4, 6, 5],
+            [4, 7, 6],
+            [0, 4, 5],
+            [0, 5, 1],
+            [1, 5, 6],
+            [1, 6, 2],
+            [2, 6, 7],
+            [2, 7, 3],
+            [3, 7, 4],
+            [3, 4, 0],
+        ];
+        let scene = mdl::Scene {
+            name: "cube".into(),
+            meshes: vec![mdl::SceneMesh {
+                vertices,
+                normals: Vec::new(),
+                faces,
+                texture_vertices: Vec::new(),
+                texture_faces: Vec::new(),
+                texture_name: None,
+                color: [1.0; 3],
+            }],
+            vertex_count: 8,
+            face_count: 12,
+        };
+        let framing = model_framing(&scene, 100);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 240.0));
+        for (yaw, pitch) in [(0.0, 0.0), (0.8, 0.4), (2.1, -1.2), (5.7, 1.45)] {
+            let camera = ModelCamera {
+                yaw,
+                pitch,
+                ..Default::default()
+            };
+            let projected = model_projected_bounds(&scene, framing, camera, viewport, 100).unwrap();
+            assert!(
+                viewport.contains_rect(projected),
+                "{projected:?} escaped {viewport:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn viewport_height_never_exceeds_available_space() {
+        for (width, height) in [(360.0, 500.0), (360.0, 150.0), (80.0, 40.0), (0.0, 0.0)] {
+            let viewport = model_viewport_height(width, height);
+            assert!(viewport >= 0.0);
+            assert!(viewport <= height);
+        }
+    }
+
+    #[test]
+    fn cursor_centered_zoom_preserves_the_anchored_model_point() {
+        let mut camera = ModelCamera {
+            pan: egui::vec2(20.0, -12.0),
+            ..Default::default()
+        };
+        let anchor = egui::vec2(100.0, 60.0);
+        let before = (anchor - camera.pan) / camera.zoom;
+        zoom_model_camera_at(&mut camera, 2.0, anchor);
+        let after = (anchor - camera.pan) / camera.zoom;
+        assert!((before - after).length() < 1.0e-5);
+    }
+
+    #[test]
+    fn viewport_render_cache_invalidates_only_for_render_inputs() {
+        let camera = ModelCamera::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(300.0, 220.0));
+        let cache = ModelViewportRenderCache {
+            model_key: "model-a".into(),
+            camera,
+            rect,
+            face_budget: MAX_MODEL_VIEWPORT_FACES,
+            shapes: Vec::new(),
+        };
+        assert!(model_render_cache_matches(
+            &cache,
+            "model-a",
+            camera,
+            rect,
+            MAX_MODEL_VIEWPORT_FACES
+        ));
+        assert!(!model_render_cache_matches(
+            &cache,
+            "model-b",
+            camera,
+            rect,
+            MAX_MODEL_VIEWPORT_FACES
+        ));
+        assert!(!model_render_cache_matches(
+            &cache,
+            "model-a",
+            ModelCamera {
+                zoom: 2.0,
+                ..camera
+            },
+            rect,
+            MAX_MODEL_VIEWPORT_FACES
+        ));
+        assert!(!model_render_cache_matches(
+            &cache,
+            "model-a",
+            camera,
+            rect.translate(egui::vec2(1.0, 0.0)),
+            MAX_MODEL_VIEWPORT_FACES
+        ));
+        assert!(!model_render_cache_matches(
+            &cache,
+            "model-a",
+            camera,
+            rect,
+            MAX_INTERACTIVE_MODEL_VIEWPORT_FACES
+        ));
     }
 
     #[test]
