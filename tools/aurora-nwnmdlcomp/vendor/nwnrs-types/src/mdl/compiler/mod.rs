@@ -688,11 +688,9 @@ impl<'a> Compiler<'a> {
                 mesh.faces.len()
             )));
         }
-        let generate_missing_tangents = node
-            .material
-            .render_hint
-            .as_deref()
-            .is_some_and(|value| value.eq_ignore_ascii_case("NormalAndSpecMapped"));
+        let generate_missing_tangents = uses_tangent_space_render_hint(
+            node.material.render_hint.as_deref(),
+        );
         let expanded = expand_mesh(mesh, generate_missing_tangents)?;
         let header_start = self.core.len();
         self.core.zeros(8);
@@ -718,12 +716,7 @@ impl<'a> Compiler<'a> {
             .u32(u32::from(node.material.render.unwrap_or(true)));
         self.core.i32(node.material.transparency_hint.unwrap_or(0));
         self.core.u32(
-            if node
-                .material
-                .render_hint
-                .as_deref()
-                .is_some_and(|value| value.eq_ignore_ascii_case("NormalAndSpecMapped"))
-            {
+            if uses_tangent_space_render_hint(node.material.render_hint.as_deref()) {
                 2
             } else {
                 0
@@ -2369,6 +2362,18 @@ fn is_bezier(node: &SemanticAnimationNode, name: &str) -> bool {
         .any(|controller| controller.eq_ignore_ascii_case(name))
 }
 
+/// NWN:EE treats these legacy spellings as the same tangent-space render path.
+/// Both must carry precomputed tangents in a compiled model so the client does
+/// not need to derive them while loading the asset.
+fn uses_tangent_space_render_hint(render_hint: Option<&str>) -> bool {
+    matches!(
+        render_hint,
+        Some(value)
+            if value.eq_ignore_ascii_case("NormalAndSpecMapped")
+                || value.eq_ignore_ascii_case("NormalTangents")
+    )
+}
+
 fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelResult<ExpandedMesh> {
     let layers = ordered_uv_layers(&mesh.uv_layers)?;
     let mut expanded = ExpandedMesh {
@@ -3085,6 +3090,38 @@ donemodel demo
         assert_eq!(binary.nodes[1].mesh.as_ref().unwrap().vertices.len(), 3);
         let semantic = lower_binary_model(&binary).expect("lower compiled fixture");
         assert_eq!(semantic.animations[0].nodes[0].position_keys.len(), 2);
+    }
+
+    #[test]
+    fn normal_tangents_hint_generates_and_stores_tangent_space_data() {
+        let ascii = parse_ascii_model(
+            "\
+newmodel demo
+beginmodelgeom demo
+node trimesh body
+  parent NULL
+  renderhint NormalTangents
+  verts 3
+    0 0 0
+    1 0 0
+    0 1 0
+  tverts 3
+    0 0 0
+    1 0 0
+    0 1 0
+  faces 1
+    0 1 2 1 0 1 2 0
+endnode
+endmodelgeom demo
+donemodel demo
+",
+        )
+        .expect("parse NormalTangents fixture");
+        let binary = compile_ascii_model(&ascii).expect("compile NormalTangents fixture");
+        let mesh = binary.nodes[0].mesh.as_ref().expect("fixture mesh");
+        assert_eq!(mesh.render_hint, 2);
+        assert_eq!(mesh.normals.len(), mesh.vertices.len());
+        assert_eq!(mesh.tangents.len(), mesh.vertices.len());
     }
 
     #[test]
