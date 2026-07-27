@@ -2,6 +2,12 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.7 — 2026-07-27
+
+- Treat NWN:EE's equivalent `NormalTangents` and `NormalAndSpecMapped` model
+  render hints identically: missing tangent and handedness data is now
+  generated and stored in compiled MDLs for either form.
+
 ## 1.3.6 — 2026-07-26
 
 - Rework the model viewport with reliable fit/reset framing, orbit, pan,
