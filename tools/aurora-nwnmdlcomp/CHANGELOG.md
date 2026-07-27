@@ -2,6 +2,8 @@
 
 ## 0.1.1 - 2026-07-22
 
+- Resolve render hints from sibling MTR resources during compile and convert
+  operations so tangent-space data is generated when the hint is external.
 - Qualified 113,161 CEP 3 models, added byte-exact preserved-source restores,
   hardened malformed input handling, and documented six unsafe source rejects.
 - Preserved empty skin-weight rows and legacy constraint tables without

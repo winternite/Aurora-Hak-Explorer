@@ -39,6 +39,7 @@ const MAX_RECENT_ARCHIVES: usize = 8;
 const MAX_INTERNAL_DRAG_ORIGINS: usize = 16;
 const MAX_MODEL_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MODEL_RENDER_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_MATERIAL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MODEL_VIEWPORT_FACES: usize = 100_000;
 const MAX_INTERACTIVE_MODEL_VIEWPORT_FACES: usize = 25_000;
 const MAX_EXTRACTED_MODEL_STRINGS: usize = 2_000;
@@ -2885,6 +2886,7 @@ impl eframe::App for HakEditor {
         let mut seen = HashSet::with_capacity(dropped.len());
         dropped.retain(|path| seen.insert(path.clone()));
         if !dropped.is_empty() {
+            let dropped_count = dropped.len();
             if let Some(position) = native_drag_local_position(ctx)
                 && let Some(index) = self
                     .tab_drop_rects
@@ -2895,6 +2897,11 @@ impl eframe::App for HakEditor {
                 self.switch_tab(index);
             }
             self.pending_drop_files.extend(dropped);
+            if self.blocking_dialog_open() {
+                self.status = format!(
+                    "Queued {dropped_count} dropped file(s) — they will be processed when the current operation finishes"
+                );
+            }
             ctx.request_repaint();
         }
         if activation_requested || !self.pending_drop_files.is_empty() {
@@ -2956,7 +2963,8 @@ impl eframe::App for HakEditor {
                 self.error = Some(directory_failures.join("\n"));
             }
         }
-        if !self.blocking_dialog_open() && self.hovered_drop_file_count > 0 {
+        if self.hovered_drop_file_count > 0 {
+            let drop_is_queued = self.blocking_dialog_open();
             egui::Area::new(egui::Id::new("file_drop_overlay"))
                 .order(egui::Order::Foreground)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -2964,7 +2972,13 @@ impl eframe::App for HakEditor {
                     egui::Frame::popup(ui.style())
                         .inner_margin(32.0)
                         .show(ui, |ui| {
-                            if self.hovered_drop_unsupported_count > 0 {
+                            if drop_is_queued {
+                                ui.heading("Drop will be queued");
+                                ui.label(format!(
+                                    "{} file(s) will be processed when the current operation finishes",
+                                    self.hovered_drop_file_count
+                                ));
+                            } else if self.hovered_drop_unsupported_count > 0 {
                                 let accepted = self
                                     .hovered_drop_file_count
                                     .saturating_sub(self.hovered_drop_unsupported_count);
@@ -4988,6 +5002,7 @@ struct ModelDependencyResolver<'a> {
     loose_directories: Vec<PathBuf>,
     game_resources: game_resources::GameResourceIndex,
     cache: BTreeMap<String, Result<Option<ModelDependency>, String>>,
+    material_cache: BTreeMap<String, Result<Option<ModelDependency>, String>>,
 }
 
 impl<'a> ModelDependencyResolver<'a> {
@@ -5064,13 +5079,15 @@ impl<'a> ModelDependencyResolver<'a> {
         loose_directories.dedup();
 
         let install_roots = discover_nwn_installations(nwn_installation);
-        let game_resources = game_resources::GameResourceIndex::build(&install_roots, 0x07d2);
+        let game_resources =
+            game_resources::GameResourceIndex::build_for_types(&install_roots, &[0x07d2, 0x0818]);
         Self {
             archives,
             sibling_archives,
             loose_directories,
             game_resources,
             cache: BTreeMap::new(),
+            material_cache: BTreeMap::new(),
         }
     }
 
@@ -5126,13 +5143,102 @@ impl<'a> ModelDependencyResolver<'a> {
         }
         Ok(None)
     }
+
+    fn resolve_material(&mut self, name: &str) -> Result<Option<ModelDependency>, String> {
+        let name = name
+            .strip_suffix(".mtr")
+            .or_else(|| name.strip_suffix(".MTR"))
+            .unwrap_or(name);
+        let key = name.to_ascii_lowercase();
+        if let Some(cached) = self.material_cache.get(&key) {
+            return cached.clone();
+        }
+        let result = self.resolve_material_uncached(name);
+        self.material_cache.insert(key, result.clone());
+        result
+    }
+
+    fn resolve_material_uncached(&self, name: &str) -> Result<Option<ModelDependency>, String> {
+        for (archive, origin) in &self.archives {
+            if let Some(entry) = find_resource_entry(archive, name, 0x0818) {
+                return read_bounded_dependency(
+                    entry,
+                    origin.clone(),
+                    MAX_MATERIAL_BYTES,
+                    "material",
+                )
+                .map(Some);
+            }
+        }
+        for path in &self.sibling_archives {
+            let Ok(archive) = Archive::open(path) else {
+                continue;
+            };
+            if let Some(entry) = find_resource_entry(&archive, name, 0x0818) {
+                return read_bounded_dependency(
+                    entry,
+                    path.display().to_string(),
+                    MAX_MATERIAL_BYTES,
+                    "material",
+                )
+                .map(Some);
+            }
+        }
+        let filename = format!("{name}.mtr");
+        for directory in &self.loose_directories {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            let path = entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    path.is_file()
+                        && path.file_name().is_some_and(|candidate| {
+                            candidate.to_string_lossy().eq_ignore_ascii_case(&filename)
+                        })
+                });
+            if let Some(path) = path {
+                let bytes = fs::read(&path).map_err(|error| error.to_string())?;
+                return checked_bounded_dependency(
+                    bytes,
+                    path.display().to_string(),
+                    MAX_MATERIAL_BYTES,
+                    "material",
+                )
+                .map(Some);
+            }
+        }
+        if let Some((bytes, path)) = self
+            .game_resources
+            .load(name, 0x0818)
+            .map_err(|error| error.to_string())?
+        {
+            return checked_bounded_dependency(
+                bytes,
+                path.display().to_string(),
+                MAX_MATERIAL_BYTES,
+                "material",
+            )
+            .map(Some);
+        }
+        Ok(None)
+    }
 }
 
 fn find_model_entry<'a>(archive: &'a Archive, name: &str) -> Option<&'a archive::Entry> {
+    find_resource_entry(archive, name, 0x07d2)
+}
+
+fn find_resource_entry<'a>(
+    archive: &'a Archive,
+    name: &str,
+    type_id: u16,
+) -> Option<&'a archive::Entry> {
     archive
         .entries
         .iter()
-        .find(|entry| entry.type_id == 0x07d2 && entry.name.eq_ignore_ascii_case(name))
+        .find(|entry| entry.type_id == type_id && entry.name.eq_ignore_ascii_case(name))
 }
 
 fn read_model_dependency(
@@ -5149,6 +5255,39 @@ fn read_model_dependency(
     }
     let bytes = entry.read_prefix(size).map_err(|error| error.to_string())?;
     checked_model_dependency(bytes, origin)
+}
+
+fn read_bounded_dependency(
+    entry: &archive::Entry,
+    origin: String,
+    limit: u64,
+    kind: &str,
+) -> Result<ModelDependency, String> {
+    let size = entry.size().map_err(|error| error.to_string())?;
+    if size > limit {
+        return Err(format!(
+            "{kind} {} exceeds the {} compilation limit",
+            entry.filename(),
+            human_size(limit)
+        ));
+    }
+    let bytes = entry.read_prefix(size).map_err(|error| error.to_string())?;
+    checked_bounded_dependency(bytes, origin, limit, kind)
+}
+
+fn checked_bounded_dependency(
+    bytes: Vec<u8>,
+    origin: String,
+    limit: u64,
+    kind: &str,
+) -> Result<ModelDependency, String> {
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{kind} from {origin} exceeds the {} compilation limit",
+            human_size(limit)
+        ));
+    }
+    Ok(ModelDependency { bytes, origin })
 }
 
 fn checked_model_dependency(bytes: Vec<u8>, origin: String) -> Result<ModelDependency, String> {
@@ -5321,6 +5460,38 @@ fn stage_model_dependencies_inner(
     origins: &mut Vec<String>,
 ) -> Result<(), String> {
     let text = String::from_utf8_lossy(source);
+    for material in text.lines().filter_map(|line| {
+        let mut tokens = line.split_whitespace();
+        tokens
+            .next()
+            .is_some_and(|token| token.eq_ignore_ascii_case("materialname"))
+            .then(|| tokens.next())
+            .flatten()
+    }) {
+        let material = material
+            .strip_suffix(".mtr")
+            .or_else(|| material.strip_suffix(".MTR"))
+            .unwrap_or(material);
+        if material.is_empty() || material.eq_ignore_ascii_case("null") {
+            continue;
+        }
+        if material.contains(['/', '\\']) || material == "." || material == ".." {
+            return Err(format!("invalid material resource name {material:?}"));
+        }
+        let key = format!("mtr:{}", material.to_ascii_lowercase());
+        if !visited.insert(key) {
+            continue;
+        }
+        let Some(dependency) = resolver.resolve_material(material)? else {
+            continue;
+        };
+        fs::write(
+            workspace.join(format!("{}.mtr", material.to_ascii_lowercase())),
+            &dependency.bytes,
+        )
+        .map_err(|error| error.to_string())?;
+        origins.push(format!("{material}.mtr from {}", dependency.origin));
+    }
     let supermodel = text.lines().find_map(|line| {
         let mut tokens = line.split_whitespace();
         let directive = tokens.next()?;
@@ -8412,6 +8583,35 @@ mod clipboard_tests {
         assert!(workspace.path().join("pfg2.mdl").is_file());
         assert!(workspace.path().join("a_fa2.mdl").is_file());
         assert!(origins.iter().all(|origin| origin.contains("open")));
+    }
+
+    #[test]
+    fn stages_external_materials_for_model_compilation() {
+        let directory = tempfile::tempdir().unwrap();
+        let material_path = directory.path().join("tangent_material.mtr");
+        fs::write(&material_path, b"renderhint NormalTangents\n").unwrap();
+
+        let active = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let mut materials = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        materials.add_file(&material_path).unwrap();
+        let tabs = vec![TabState::new(materials, false)];
+        let mut resolver = ModelDependencyResolver::new(&active, &tabs, None);
+        let workspace = tempfile::tempdir().unwrap();
+        let source = b"newmodel demo\nsetsupermodel demo NULL\nbeginmodelgeom demo\nnode trimesh body\n parent NULL\n materialname tangent_material\nendnode\nendmodelgeom demo\ndonemodel demo\n";
+        let origins = stage_model_dependencies(
+            &mut resolver,
+            source,
+            workspace.path(),
+            &mut BTreeSet::new(),
+        )
+        .expect("the open archive should satisfy the referenced material");
+
+        assert_eq!(origins.len(), 1);
+        assert_eq!(
+            fs::read(workspace.path().join("tangent_material.mtr")).unwrap(),
+            b"renderhint NormalTangents\n"
+        );
+        assert!(origins[0].contains("open"));
     }
 
     #[test]

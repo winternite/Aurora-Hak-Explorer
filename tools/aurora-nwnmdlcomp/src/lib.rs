@@ -6,15 +6,19 @@ mod routines;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     io::Cursor,
+    path::Path,
 };
 
 use anyhow::{Context, Result, bail};
 use nwnrs_types::mdl::{
-    BinaryToAsciiOptions, ModelEncoding, compile_ascii_model, detect_model_encoding,
+    BinaryToAsciiOptions, ModelEncoding, compile_ascii_model,
+    compile_ascii_model_with_material_render_hints, detect_model_encoding,
     lower_binary_model_to_ascii_with_options, parse_binary_model_bytes, read_ascii_model,
     restore_compiled_model, write_ascii_model, write_original_binary_model,
 };
+use nwnrs_types::mtr::MtrMaterial;
 
 /// Options controlling ASCII-to-binary compilation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -55,6 +59,62 @@ pub struct ValidationReport {
 /// Returns an error for binary input, malformed or unsupported ASCII, engine
 /// limit violations, or an internally inconsistent compiled representation.
 pub fn compile_bytes(source: &[u8], options: CompileOptions) -> Result<Vec<u8>> {
+    compile_bytes_with_material_render_hints(source, options, &BTreeMap::new())
+}
+
+/// Compiles ASCII MDL bytes and resolves MTR render hints from `directory`.
+///
+/// Referenced materials are matched case-insensitively by resref. Only MTR
+/// files named by `materialname` statements are parsed.
+///
+/// # Errors
+///
+/// Returns an error when a referenced MTR cannot be parsed or when normal MDL
+/// parsing, compilation, validation, or serialization fails.
+pub fn compile_bytes_with_material_directory(
+    source: &[u8],
+    options: CompileOptions,
+    directory: &Path,
+) -> Result<Vec<u8>> {
+    let names = referenced_material_names(source);
+    if names.is_empty() {
+        return compile_bytes(source, options);
+    }
+    let mut hints = BTreeMap::new();
+    if let Ok(entries) = fs::read_dir(directory) {
+        for path in entries
+            .filter_map(std::result::Result::ok)
+            .map(|entry| entry.path())
+        {
+            if !path.is_file()
+                || !path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("mtr"))
+            {
+                continue;
+            }
+            let Some(stem) = path.file_stem().map(|stem| stem.to_string_lossy()) else {
+                continue;
+            };
+            let key = stem.to_ascii_lowercase();
+            if !names.contains(&key) {
+                continue;
+            }
+            let material = MtrMaterial::from_file(&path)
+                .with_context(|| format!("failed to parse referenced MTR {}", path.display()))?;
+            if let Some(render_hint) = material.render_hint {
+                hints.insert(key, render_hint);
+            }
+        }
+    }
+    compile_bytes_with_material_render_hints(source, options, &hints)
+}
+
+fn compile_bytes_with_material_render_hints(
+    source: &[u8],
+    options: CompileOptions,
+    material_render_hints: &BTreeMap<String, String>,
+) -> Result<Vec<u8>> {
     if detect_model_encoding(source) == ModelEncoding::Compiled {
         bail!("input is already a compiled binary MDL");
     }
@@ -71,7 +131,12 @@ pub fn compile_bytes(source: &[u8], options: CompileOptions) -> Result<Vec<u8>> 
     if let Ok(original) = restore_compiled_model(&ascii) {
         return Ok(original.into_bytes());
     }
-    let binary = compile_ascii_model(&ascii).context("failed to compile semantic MDL")?;
+    let binary = if material_render_hints.is_empty() {
+        compile_ascii_model(&ascii)
+    } else {
+        compile_ascii_model_with_material_render_hints(&ascii, material_render_hints)
+    }
+    .context("failed to compile semantic MDL")?;
     let mut output = Vec::new();
     write_original_binary_model(&mut output, &binary)
         .context("failed to serialize compiled MDL")?;
@@ -80,6 +145,26 @@ pub fn compile_bytes(source: &[u8], options: CompileOptions) -> Result<Vec<u8>> 
         .context("failed to finalize BioWare routine tables")?;
     parse_binary_model_bytes(&output).context("compiled MDL failed self-validation")?;
     Ok(output)
+}
+
+fn referenced_material_names(source: &[u8]) -> BTreeSet<String> {
+    String::from_utf8_lossy(source)
+        .lines()
+        .filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            tokens
+                .next()
+                .is_some_and(|token| token.eq_ignore_ascii_case("materialname"))
+                .then(|| tokens.next())
+                .flatten()
+        })
+        .map(|name| {
+            name.strip_suffix(".mtr")
+                .or_else(|| name.strip_suffix(".MTR"))
+                .unwrap_or(name)
+                .to_ascii_lowercase()
+        })
+        .collect()
 }
 
 fn normalize_long_node_names(source: Vec<u8>) -> Vec<u8> {
@@ -212,6 +297,37 @@ pub fn convert_bytes(source: &[u8], preserve_compiled_source: bool) -> Result<Ve
             CompileOptions {
                 legacy_compatibility: true,
             },
+        ),
+        ModelEncoding::Compiled => decompile_bytes(
+            source,
+            DecompileOptions {
+                preserve_compiled_source,
+            },
+        ),
+    }
+}
+
+/// Converts a model while resolving external MTR render hints for ASCII input.
+///
+/// Compiled input is decompiled normally because it already contains its
+/// effective render-hint and tangent-space data.
+///
+/// # Errors
+///
+/// Returns any MTR-resolution, parsing, compilation, validation,
+/// decompilation, or serialization error raised by the selected conversion.
+pub fn convert_bytes_with_material_directory(
+    source: &[u8],
+    preserve_compiled_source: bool,
+    directory: &Path,
+) -> Result<Vec<u8>> {
+    match detect_model_encoding(source) {
+        ModelEncoding::Ascii => compile_bytes_with_material_directory(
+            source,
+            CompileOptions {
+                legacy_compatibility: true,
+            },
+            directory,
         ),
         ModelEncoding::Compiled => decompile_bytes(
             source,

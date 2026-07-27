@@ -26,7 +26,12 @@ pub struct GameResourceIndex {
 }
 
 impl GameResourceIndex {
+    #[cfg(test)]
     pub fn build(install_roots: &[PathBuf], resource_type: u16) -> Self {
+        Self::build_for_types(install_roots, &[resource_type])
+    }
+
+    pub fn build_for_types(install_roots: &[PathBuf], resource_types: &[u16]) -> Self {
         let mut key_files = Vec::new();
         let mut seen = BTreeMap::<PathBuf, ()>::new();
         // Resource lookup walks locations in reverse insertion order. Index
@@ -46,7 +51,7 @@ impl GameResourceIndex {
         }
         let mut resources = BTreeMap::<(String, u16), Vec<ResourceLocation>>::new();
         for key_path in key_files {
-            let _ = index_key_file(&key_path, resource_type, &mut resources);
+            let _ = index_key_file(&key_path, resource_types, &mut resources);
         }
         Self { resources }
     }
@@ -86,7 +91,7 @@ fn collect_key_files(directory: &Path, depth: usize, output: &mut Vec<PathBuf>) 
 
 fn index_key_file(
     key_path: &Path,
-    wanted_type: u16,
+    wanted_types: &[u16],
     output: &mut BTreeMap<(String, u16), Vec<ResourceLocation>>,
 ) -> io::Result<()> {
     let file_len = fs::metadata(key_path)?.len();
@@ -161,7 +166,7 @@ fn index_key_file(
         input.read_exact(&mut resref)?;
         let resource_type = read_u16(&mut input)?;
         let resource_id = read_u32(&mut input)?;
-        if resource_type != wanted_type {
+        if !wanted_types.contains(&resource_type) {
             continue;
         }
         let end = resref

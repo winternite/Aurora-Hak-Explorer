@@ -9,7 +9,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use aurora_nwnmdlcomp::{
-    CompileOptions, DecompileOptions, compile_bytes, convert_bytes, decompile_bytes, validate_bytes,
+    CompileOptions, DecompileOptions, compile_bytes_with_material_directory,
+    convert_bytes_with_material_directory, decompile_bytes, validate_bytes,
 };
 use clap::{Args, Parser, Subcommand};
 use glob::{MatchOptions, Pattern, glob};
@@ -219,11 +220,12 @@ fn run_transform(common: &CommonTransform, operation: Operation, quiet: bool) ->
                 fs::read(input).with_context(|| format!("failed to read {}", input.display()))?;
             let output = output_path(input, common, operation, &source)?;
             let transformed = match operation {
-                Operation::Compile { strict } => compile_bytes(
+                Operation::Compile { strict } => compile_bytes_with_material_directory(
                     &source,
                     CompileOptions {
                         legacy_compatibility: !strict,
                     },
+                    input.parent().unwrap_or_else(|| Path::new(".")),
                 ),
                 Operation::Decompile { preserve } => decompile_bytes(
                     &source,
@@ -231,7 +233,11 @@ fn run_transform(common: &CommonTransform, operation: Operation, quiet: bool) ->
                         preserve_compiled_source: preserve,
                     },
                 ),
-                Operation::Convert { preserve } => convert_bytes(&source, preserve),
+                Operation::Convert { preserve } => convert_bytes_with_material_directory(
+                    &source,
+                    preserve,
+                    input.parent().unwrap_or_else(|| Path::new(".")),
+                ),
             }
             .with_context(|| format!("while processing {}", input.display()))?;
             atomic_write(&output, &transformed, common.force)?;

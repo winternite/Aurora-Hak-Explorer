@@ -7,6 +7,13 @@ All notable changes to Aurora Hak Explorer are recorded here.
 - Treat NWN:EE's equivalent `NormalTangents` and `NormalAndSpecMapped` model
   render hints identically: missing tangent and handedness data is now
   generated and stored in compiled MDLs for either form.
+- Resolve render hints from referenced external MTR resources during model
+  compilation, including materials stored in open or neighboring HAKs,
+  override/development folders, and the selected NWN:EE installation.
+- Harden X11 and XWayland file imports against aborted drags, failed selection
+  requests, late bridge events, mixed valid/invalid URI lists, and large
+  incremental transfers; drops made during another operation are now visibly
+  queued.
 
 ## 1.3.6 — 2026-07-26
 

@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::io;
 use std::os::raw::*;
 use std::path::{Path, PathBuf};
 use std::str::Utf8Error;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use percent_encoding::percent_decode;
 use x11rb::protocol::xproto::{self, ConnectionExt};
@@ -51,6 +53,7 @@ pub struct Dnd {
     pub incremental: Option<IncrementalTransfer>,
     pub drop_requested: bool,
     pub selection_requested: bool,
+    drop_deadline: Option<Instant>,
 }
 
 pub struct IncrementalTransfer {
@@ -59,6 +62,7 @@ pub struct IncrementalTransfer {
 }
 
 const MAX_INCREMENTAL_DND_BYTES: usize = 128 * 1024 * 1024;
+const DND_TRANSFER_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Result<Self, X11Error> {
@@ -71,6 +75,7 @@ impl Dnd {
             incremental: None,
             drop_requested: false,
             selection_requested: false,
+            drop_deadline: None,
         })
     }
 
@@ -82,6 +87,24 @@ impl Dnd {
         self.incremental = None;
         self.drop_requested = false;
         self.selection_requested = false;
+        self.drop_deadline = None;
+    }
+
+    pub fn begin_drop_wait(&mut self) {
+        self.drop_requested = true;
+        self.drop_deadline = Some(Instant::now() + DND_TRANSFER_TIMEOUT);
+    }
+
+    pub fn transfer_expired(&self) -> bool {
+        self.drop_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    pub fn retry_selection(&mut self) {
+        self.result = None;
+        self.incremental = None;
+        self.selection_requested = false;
+        self.drop_deadline = None;
     }
 
     pub unsafe fn send_status(
@@ -212,9 +235,9 @@ impl Dnd {
         }
 
         if reply.value.is_empty() {
-            let mut data = std::mem::take(&mut transfer.data);
+            let data = std::mem::take(&mut transfer.data);
             self.incremental = None;
-            return Ok(Some(self.parse_data(&mut data)));
+            return Ok(Some(parse_uri_list(&data)));
         }
         if append_incremental_data(&mut transfer.data, &reply.value).is_err() {
             self.incremental = None;
@@ -223,33 +246,66 @@ impl Dnd {
         Ok(None)
     }
 
-    pub fn parse_data(&self, data: &mut [c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
-        if !data.is_empty() {
-            let mut path_list = Vec::new();
-            let decoded = percent_decode(data).decode_utf8()?.into_owned();
-            for uri in decoded.split("\r\n").filter(|u| !u.is_empty()) {
-                // The format is specified as protocol://host/path
-                // However, it's typically simply protocol:///path
-                let path_str = if uri.starts_with("file://") {
-                    let path_str = uri.replace("file://", "");
-                    if !path_str.starts_with('/') {
-                        // A hostname is specified
-                        // Supporting this case is beyond the scope of my mental health
-                        return Err(DndDataParseError::HostnameSpecified(path_str));
-                    }
-                    path_str
-                } else {
-                    // Only the file protocol is supported
-                    return Err(DndDataParseError::UnexpectedProtocol(uri.to_owned()));
-                };
+    pub fn parse_data(&self, data: &[c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
+        parse_uri_list(data)
+    }
+}
 
-                let path = Path::new(&path_str).canonicalize()?;
-                path_list.push(path);
+fn parse_uri_list(data: &[c_uchar]) -> Result<Vec<PathBuf>, DndDataParseError> {
+    if data.is_empty() {
+        return Err(DndDataParseError::EmptyData);
+    }
+
+    let text = std::str::from_utf8(data)?;
+    let mut paths = Vec::new();
+    let mut seen = HashSet::new();
+    let mut first_error = None;
+
+    for encoded_uri in text.lines().map(str::trim).filter(|line| {
+        !line.is_empty() && !line.starts_with('#')
+    }) {
+        let uri = match percent_decode(encoded_uri.as_bytes()).decode_utf8() {
+            Ok(uri) => uri,
+            Err(error) => {
+                first_error.get_or_insert(DndDataParseError::InvalidUtf8(error));
+                continue;
             }
-            Ok(path_list)
+        };
+        let path_str = if let Some(remainder) = uri.strip_prefix("file://") {
+            if let Some(path) = remainder.strip_prefix('/') {
+                format!("/{path}")
+            } else if remainder
+                .get(..10)
+                .is_some_and(|host| host.eq_ignore_ascii_case("localhost/"))
+            {
+                format!("/{}", &remainder[10..])
+            } else {
+                first_error.get_or_insert_with(|| {
+                    DndDataParseError::HostnameSpecified(remainder.to_owned())
+                });
+                continue;
+            }
+        } else if let Some(path) = uri.strip_prefix("file:") {
+            path.to_owned()
         } else {
-            Err(DndDataParseError::EmptyData)
+            first_error
+                .get_or_insert_with(|| DndDataParseError::UnexpectedProtocol(uri.into_owned()));
+            continue;
+        };
+
+        match Path::new(&path_str).canonicalize() {
+            Ok(path) if seen.insert(path.clone()) => paths.push(path),
+            Ok(_) => {}
+            Err(error) => {
+                first_error.get_or_insert(DndDataParseError::UnresolvablePath(error));
+            }
         }
+    }
+
+    if paths.is_empty() {
+        Err(first_error.unwrap_or(DndDataParseError::EmptyData))
+    } else {
+        Ok(paths)
     }
 }
 
@@ -283,5 +339,22 @@ mod tests {
     fn incremental_buffer_rejects_unbounded_payloads() {
         let mut payload = vec![0; MAX_INCREMENTAL_DND_BYTES];
         assert!(append_incremental_data(&mut payload, b"x").is_err());
+    }
+
+    #[test]
+    fn uri_list_accepts_lf_comments_localhost_and_skips_bad_entries() {
+        let current = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let encoded = current.to_string_lossy().replace(' ', "%20");
+        let payload = format!(
+            "# Dolphin drag\nfile://localhost{encoded}\nfile:///definitely/missing/ahe-file\n"
+        );
+
+        assert_eq!(parse_uri_list(payload.as_bytes()).unwrap(), vec![current]);
+    }
+
+    #[test]
+    fn uri_list_rejects_a_payload_without_a_valid_local_file() {
+        let error = parse_uri_list(b"https://example.invalid/file\nfile://remotehost/tmp/file\n");
+        assert!(error.is_err());
     }
 }

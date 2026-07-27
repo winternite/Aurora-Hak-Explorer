@@ -46,9 +46,50 @@ const MAX_SKIN_INFLUENCES: usize = 4;
 /// # Ok::<(), nwnrs_types::mdl::ModelError>(())
 /// ```
 pub fn compile_ascii_model(model: &crate::mdl::AsciiModel) -> ModelResult<BinaryModel> {
+    compile_ascii_model_with_material_render_hints(model, &BTreeMap::new())
+}
+
+/// Compiles a parsed ASCII MDL while applying render hints resolved from
+/// external MTR resources.
+///
+/// MTR render hints take precedence over hints authored directly on the MDL
+/// node, matching NWN:EE material resolution. Map keys are material resrefs
+/// without the optional `.mtr` suffix and are matched case-insensitively.
+///
+/// # Errors
+///
+/// Returns the same validation errors as [`compile_ascii_model`].
+pub fn compile_ascii_model_with_material_render_hints(
+    model: &crate::mdl::AsciiModel,
+    material_render_hints: &BTreeMap<String, String>,
+) -> ModelResult<BinaryModel> {
     let semantic = lower_ascii_model(model)?;
     reject_lossy_source_diagnostics(&semantic)?;
+    let mut semantic = semantic;
+    apply_material_render_hints(&mut semantic, material_render_hints);
     compile_semantic_model(&semantic)
+}
+
+fn apply_material_render_hints(
+    model: &mut SemanticModel,
+    material_render_hints: &BTreeMap<String, String>,
+) {
+    if material_render_hints.is_empty() {
+        return;
+    }
+    for node in &mut model.nodes {
+        let Some(material_name) = node.material.material_name.as_deref() else {
+            continue;
+        };
+        let normalized = material_name
+            .strip_suffix(".mtr")
+            .or_else(|| material_name.strip_suffix(".MTR"))
+            .unwrap_or(material_name)
+            .to_ascii_lowercase();
+        if let Some(render_hint) = material_render_hints.get(&normalized) {
+            node.material.render_hint = Some(render_hint.clone());
+        }
+    }
 }
 
 /// Compiles a semantic MDL into a BioWare-compatible compiled model.
@@ -688,9 +729,8 @@ impl<'a> Compiler<'a> {
                 mesh.faces.len()
             )));
         }
-        let generate_missing_tangents = uses_tangent_space_render_hint(
-            node.material.render_hint.as_deref(),
-        );
+        let generate_missing_tangents =
+            uses_tangent_space_render_hint(node.material.render_hint.as_deref());
         let expanded = expand_mesh(mesh, generate_missing_tangents)?;
         let header_start = self.core.len();
         self.core.zeros(8);
@@ -3032,13 +3072,14 @@ fn normalize(value: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use crate::mdl::{
         SemanticController, SemanticControllerKey, SemanticEmitterController, SemanticEmitterKey,
-        SemanticSkinWeight, compile_ascii_model, compile_semantic_model,
-        controllers::EMITTER_CONTROLLER_DEFINITIONS, lower_ascii_model, lower_binary_model,
-        lower_binary_model_to_ascii, parse_ascii_model, parse_binary_model_bytes,
+        SemanticSkinWeight, compile_ascii_model, compile_ascii_model_with_material_render_hints,
+        compile_semantic_model, controllers::EMITTER_CONTROLLER_DEFINITIONS, lower_ascii_model,
+        lower_binary_model, lower_binary_model_to_ascii, parse_ascii_model,
+        parse_binary_model_bytes,
     };
 
     #[test]
@@ -3118,6 +3159,40 @@ donemodel demo
         )
         .expect("parse NormalTangents fixture");
         let binary = compile_ascii_model(&ascii).expect("compile NormalTangents fixture");
+        let mesh = binary.nodes[0].mesh.as_ref().expect("fixture mesh");
+        assert_eq!(mesh.render_hint, 2);
+        assert_eq!(mesh.normals.len(), mesh.vertices.len());
+        assert_eq!(mesh.tangents.len(), mesh.vertices.len());
+    }
+
+    #[test]
+    fn external_material_hint_generates_and_stores_tangent_space_data() {
+        let ascii = parse_ascii_model(
+            "\
+newmodel demo
+beginmodelgeom demo
+node trimesh body
+  parent NULL
+  materialname tangent_material
+  verts 3
+    0 0 0
+    1 0 0
+    0 1 0
+  tverts 3
+    0 0 0
+    1 0 0
+    0 1 0
+  faces 1
+    0 1 2 1 0 1 2 0
+endnode
+endmodelgeom demo
+donemodel demo
+",
+        )
+        .expect("parse external-material fixture");
+        let hints = BTreeMap::from([("tangent_material".to_owned(), "NormalTangents".to_owned())]);
+        let binary = compile_ascii_model_with_material_render_hints(&ascii, &hints)
+            .expect("compile external-material fixture");
         let mesh = binary.nodes[0].mesh.as_ref().expect("fixture mesh");
         assert_eq!(mesh.render_hint, 2);
         assert_eq!(mesh.normals.len(), mesh.vertices.len());

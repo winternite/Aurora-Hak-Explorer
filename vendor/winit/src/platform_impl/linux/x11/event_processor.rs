@@ -79,6 +79,9 @@ impl EventProcessor {
     where
         F: FnMut(&RootAEL, Event<T>),
     {
+        if self.dnd.transfer_expired() {
+            self.dnd.reset();
+        }
         self.process_xevent(xev, &mut callback);
 
         let window_target = Self::window_target_mut(&mut self.target);
@@ -456,6 +459,10 @@ impl EventProcessor {
 
         if xev.message_type == atoms[XdndEnter] as c_ulong {
             let source_window = xev.data.get_long(0) as xproto::Window;
+            // A source may disappear without sending XdndLeave (or an XWayland
+            // bridge may deliver the next enter first). Never let that stale
+            // selection state poison the next drag.
+            self.dnd.reset();
             let flags = xev.data.get_long(1);
             let version = flags >> 24;
             self.dnd.version = Some(version);
@@ -556,7 +563,7 @@ impl EventProcessor {
                 // The source has already announced the drop, but its large URI
                 // list may still be awaiting SelectionNotify or arriving through
                 // ICCCM INCR chunks. Defer DroppedFile and XdndFinished.
-                self.dnd.drop_requested = true;
+                self.dnd.begin_drop_wait();
                 return;
             }
             self.dispatch_dnd_result(window, true, &mut callback);
@@ -564,6 +571,12 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndLeave] as c_ulong {
+            // XdndDrop and XdndLeave are mutually exclusive, but some bridges
+            // send Leave while an ICCCM INCR payload is still arriving. Keep
+            // that bounded transfer alive until it completes or times out.
+            if self.dnd.drop_requested && !self.dnd.transfer_expired() {
+                return;
+            }
             self.dnd.reset();
             let event = Event::WindowEvent {
                 window_id,
@@ -585,6 +598,14 @@ impl EventProcessor {
         wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
 
         if xev.property != atoms[XdndSelection] as c_ulong {
+            if self.dnd.drop_requested {
+                self.dnd.result = Some(Err(
+                    crate::platform_impl::x11::dnd::DndDataParseError::EmptyData,
+                ));
+                self.dispatch_dnd_result(window, true, &mut callback);
+            } else {
+                self.dnd.retry_selection();
+            }
             return;
         }
 
@@ -593,18 +614,24 @@ impl EventProcessor {
         match unsafe { self.dnd.read_data(window) } {
             Ok(mut data) => {
                 let parse_result = self.dnd.parse_data(&mut data);
-                self.dnd.result = Some(parse_result);
-                self.dispatch_dnd_result(window, self.dnd.drop_requested, &mut callback);
+                if parse_result.is_ok() || self.dnd.drop_requested {
+                    self.dnd.result = Some(parse_result);
+                    self.dispatch_dnd_result(window, self.dnd.drop_requested, &mut callback);
+                } else {
+                    self.dnd.retry_selection();
+                }
             }
             Err(error) if error.is_actual_property_type(atoms[INCR]) => unsafe {
                 self.dnd.begin_incremental(window);
             },
             Err(_) => {
-                self.dnd.result = Some(Err(
-                    crate::platform_impl::x11::dnd::DndDataParseError::EmptyData,
-                ));
                 if self.dnd.drop_requested {
+                    self.dnd.result = Some(Err(
+                        crate::platform_impl::x11::dnd::DndDataParseError::EmptyData,
+                    ));
                     self.dispatch_dnd_result(window, true, &mut callback);
+                } else {
+                    self.dnd.retry_selection();
                 }
             }
         }
@@ -922,16 +949,22 @@ impl EventProcessor {
             let completed = unsafe { self.dnd.read_incremental_chunk(window) };
             match completed {
                 Ok(Some(result)) => {
-                    self.dnd.result = Some(result);
-                    self.dispatch_dnd_result(window, self.dnd.drop_requested, &mut callback);
+                    if result.is_ok() || self.dnd.drop_requested {
+                        self.dnd.result = Some(result);
+                        self.dispatch_dnd_result(window, self.dnd.drop_requested, &mut callback);
+                    } else {
+                        self.dnd.retry_selection();
+                    }
                 }
                 Ok(None) => {}
                 Err(_) => {
-                    self.dnd.result = Some(Err(
-                        crate::platform_impl::x11::dnd::DndDataParseError::EmptyData,
-                    ));
                     if self.dnd.drop_requested {
+                        self.dnd.result = Some(Err(
+                            crate::platform_impl::x11::dnd::DndDataParseError::EmptyData,
+                        ));
                         self.dispatch_dnd_result(window, true, &mut callback);
+                    } else {
+                        self.dnd.retry_selection();
                     }
                 }
             }
