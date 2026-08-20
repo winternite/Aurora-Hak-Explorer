@@ -4747,11 +4747,7 @@ impl eframe::App for HakEditor {
                 .show(&ctx, |ui| {
                     ui.set_min_width(450.0);
                     ui.spacing_mut().item_spacing.y = 12.0;
-                    ui.label(
-                        RichText::new(format!("Unsaved Module - {label}"))
-                            .size(22.0)
-                            .strong(),
-                    );
+                    ui.label(RichText::new("Unsaved changes").size(22.0).strong());
                     ui.separator();
                     ui.label(
                         RichText::new(format!("{label} has unsaved changes."))
@@ -4767,12 +4763,15 @@ impl eframe::App for HakEditor {
                         .size(17.0),
                     );
                     ui.add_space(6.0);
-                    let button_width = 90.0;
+                    let button_width = 120.0;
+                    let button_spacing = ui.spacing().item_spacing.x;
+                    let button_row_width = button_width * 3.0 + button_spacing * 2.0;
                     ui.horizontal(|ui| {
+                        ui.add_space(((ui.available_width() - button_row_width) / 2.0).max(0.0));
                         if ui
                             .add_sized(
-                                [button_width, 30.0],
-                                egui::Button::new(RichText::new("Save")),
+                                [button_width, 38.0],
+                                egui::Button::new(RichText::new("Save").size(16.0)),
                             )
                             .clicked()
                         {
@@ -4780,8 +4779,8 @@ impl eframe::App for HakEditor {
                         }
                         if ui
                             .add_sized(
-                                [button_width, 30.0],
-                                egui::Button::new(RichText::new("Discard")),
+                                [button_width, 38.0],
+                                egui::Button::new(RichText::new("Discard").size(16.0)),
                             )
                             .clicked()
                         {
@@ -4789,8 +4788,8 @@ impl eframe::App for HakEditor {
                         }
                         if ui
                             .add_sized(
-                                [button_width, 30.0],
-                                egui::Button::new(RichText::new("Cancel")),
+                                [button_width, 38.0],
+                                egui::Button::new(RichText::new("Cancel").size(16.0)),
                             )
                             .clicked()
                         {
