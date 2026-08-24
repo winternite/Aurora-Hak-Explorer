@@ -38,6 +38,7 @@ const MAX_TEXTURE_SIDE: u32 = 4096;
 const MAX_RECENT_ARCHIVES: usize = 8;
 const MAX_INTERNAL_DRAG_ORIGINS: usize = 16;
 const MAX_MODEL_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_NSS_CLIPBOARD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MODEL_RENDER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MATERIAL_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_MODEL_DEPENDENCIES: usize = 4_096;
@@ -2509,6 +2510,25 @@ impl HakEditor {
         Ok(self.clipboard.as_mut().unwrap())
     }
 
+    fn copy_nss_script_to_clipboard(&mut self, entry: &Entry) {
+        let filename = entry.filename();
+        let text = match nss_clipboard_text(entry) {
+            Ok(text) => text,
+            Err(error) => {
+                self.fail("Could not copy script to the clipboard", error);
+                return;
+            }
+        };
+        if let Err(error) = self
+            .system_clipboard()
+            .and_then(|clipboard| clipboard.set_text(text).map_err(|error| error.to_string()))
+        {
+            self.fail("Could not copy script to the clipboard", error);
+            return;
+        }
+        self.status = format!("Copied {filename} source to the clipboard");
+    }
+
     fn prune_clipboard_exports(&mut self) {
         let current_clipboard_directory = self
             .clipboard_exports
@@ -3869,6 +3889,18 @@ impl eframe::App for HakEditor {
                                 ui.add_space(8.0);
                                 ui.group(|ui| {
                                     ui.set_min_height(300.0);
+                                    if extension == "nss" {
+                                        if ui
+                                            .button("Copy script to clipboard")
+                                            .on_hover_text(
+                                                "Copy the complete NWScript source as text",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.copy_nss_script_to_clipboard(entry);
+                                        }
+                                        ui.separator();
+                                    }
                                     if is_previewable_image(&extension) {
                                         self.show_image_preview(ui, entry);
                                     } else if extension == "mdl" {
@@ -6927,6 +6959,25 @@ fn is_text_type(extension: &str) -> bool {
     )
 }
 
+fn nss_clipboard_text(entry: &Entry) -> Result<String, String> {
+    if entry.extension() != "nss" {
+        return Err("the selected resource is not an NSS script".to_owned());
+    }
+    let size = entry
+        .size()
+        .map_err(|error| format!("Could not inspect script: {error}"))?;
+    if size > MAX_NSS_CLIPBOARD_BYTES {
+        return Err(format!(
+            "script is too large to copy ({} limit)",
+            human_size(MAX_NSS_CLIPBOARD_BYTES)
+        ));
+    }
+    let bytes = entry
+        .read_prefix(size)
+        .map_err(|error| format!("Could not read script: {error}"))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 fn mtr_diffuse_texture(bytes: &[u8]) -> Option<String> {
     String::from_utf8_lossy(bytes).lines().find_map(|line| {
         let line = line.split("//").next().unwrap_or_default().trim();
@@ -8386,6 +8437,27 @@ mod clipboard_tests {
         let mut history = EditHistory::default();
         assert!(history.record(transaction));
         assert!(history_references_directory(&history, directory.path()));
+    }
+
+    #[test]
+    fn nss_clipboard_text_reads_the_complete_script_and_bounds_input() {
+        let directory = tempfile::tempdir().unwrap();
+        let script_path = directory.path().join("sample.nss");
+        let source = "void main()\n{\n    SendMessageToPC(OBJECT_SELF, \"Hello\");\n}\n";
+        fs::write(&script_path, source).unwrap();
+        let archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let script = archive.prepare_incoming_file(&script_path).unwrap();
+        assert_eq!(nss_clipboard_text(&script).unwrap(), source);
+
+        let oversized_path = directory.path().join("oversized.nss");
+        let oversized = fs::File::create(&oversized_path).unwrap();
+        oversized.set_len(MAX_NSS_CLIPBOARD_BYTES + 1).unwrap();
+        let oversized = archive.prepare_incoming_file(&oversized_path).unwrap();
+        assert!(
+            nss_clipboard_text(&oversized)
+                .unwrap_err()
+                .contains("too large to copy")
+        );
     }
 
     #[test]
