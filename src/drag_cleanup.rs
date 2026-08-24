@@ -182,6 +182,7 @@ fn is_safe_temp_directory(path: &Path) -> bool {
                     "ahe-clipboard-",
                     "ahe-model-compiler-",
                     "ahe-model-compile-",
+                    "ahe-model-convert-",
                 ]
                 .iter()
                 .any(|prefix| name.starts_with(prefix) && name.len() > prefix.len())
@@ -242,6 +243,7 @@ mod tests {
             "ahe-clipboard-",
             "ahe-model-compiler-",
             "ahe-model-compile-",
+            "ahe-model-convert-",
         ] {
             let directory = tempfile::Builder::new().prefix(prefix).tempdir().unwrap();
             assert!(is_recoverable_directory(directory.path()));

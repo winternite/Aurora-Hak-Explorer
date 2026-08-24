@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -14,8 +15,14 @@ const HEADER_SIZE: u64 = 160;
 const BIF_HEADER_SIZE: u64 = 20;
 const BIF_RESOURCE_ENTRY_SIZE: u64 = 16;
 const MAX_ARCHIVE_ENTRIES: usize = 1_000_000;
+const MAX_LOCALIZED_STRINGS: usize = 65_536;
 const MAX_LOCALIZED_STRING_TABLE_SIZE: u64 = 64 * 1024 * 1024;
 static NEXT_ARCHIVE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ENTRY_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_entry_instance_id() -> u64 {
+    NEXT_ENTRY_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArchiveVersion {
@@ -94,6 +101,9 @@ pub struct Entry {
     pub name: String,
     pub type_id: u16,
     pub data: EntryData,
+    // Transient identity for duplicate-safe UI edits. This is deliberately
+    // unrelated to the ERF key row's on-disk Resource ID.
+    instance_id: u64,
     model_compiled: OnceLock<Option<bool>>,
 }
 
@@ -107,8 +117,20 @@ impl Entry {
     pub fn filename(&self) -> String {
         format!("{}.{}", self.name, self.extension())
     }
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
+    }
+    pub(crate) fn set_instance_id(&mut self, instance_id: u64) {
+        self.instance_id = instance_id;
+    }
     pub fn safe_filename(&self) -> io::Result<String> {
         validate_archive_resource_name(&self.name, usize::MAX)?;
+        #[cfg(windows)]
+        if !windows_export_name_is_safe(&self.name) {
+            return Err(invalid(
+                "resource name cannot be represented safely as a Windows filename",
+            ));
+        }
         Ok(self.filename())
     }
     pub fn size(&self) -> io::Result<u64> {
@@ -129,47 +151,101 @@ impl Entry {
                 .map(|prefix| prefix == [0, 0, 0, 0])
         })
     }
-    fn copy_to(&self, output: &mut impl Write) -> io::Result<u64> {
+    fn copy_exact_to(&self, output: &mut impl Write, expected_size: u64) -> io::Result<()> {
         match &self.data {
             EntryData::ArchiveSlice { path, offset, size } => {
+                if *size != expected_size {
+                    return Err(invalid("resource size changed while it was being copied"));
+                }
                 let mut file = BufReader::new(File::open(path)?);
                 file.seek(SeekFrom::Start(*offset))?;
-                io::copy(&mut file.take(*size), output)
+                let copied = io::copy(&mut file.take(*size), output)?;
+                if copied != *size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "archive was truncated while resource data was being copied",
+                    ));
+                }
             }
             EntryData::ExternalFile(path) => {
-                io::copy(&mut BufReader::new(File::open(path)?), output)
+                let file = File::open(path)?;
+                if file.metadata()?.len() != expected_size {
+                    return Err(invalid(
+                        "resource file size changed while the archive was being written",
+                    ));
+                }
+                let copied = io::copy(&mut BufReader::new(file).take(expected_size), output)?;
+                if copied != expected_size {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "resource file was truncated while it was being copied",
+                    ));
+                }
             }
             EntryData::Memory(data) => {
+                if data.len() as u64 != expected_size {
+                    return Err(invalid("in-memory resource size changed unexpectedly"));
+                }
                 output.write_all(data)?;
-                Ok(data.len() as u64)
             }
         }
+        Ok(())
     }
 
     pub fn export_to(&self, output: impl AsRef<Path>) -> io::Result<()> {
-        let mut writer = BufWriter::new(File::create(output)?);
-        self.copy_to(&mut writer)?;
-        writer.flush()
+        let output = output.as_ref();
+        if self.source_is(output)? {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to export a resource over its source file",
+            ));
+        }
+        let size = self.size()?;
+        atomic_write_file(output, |file| {
+            let mut writer = BufWriter::new(file);
+            self.copy_exact_to(&mut writer, size)?;
+            writer.flush()
+        })
     }
 
     pub fn read_prefix(&self, limit: u64) -> io::Result<Vec<u8>> {
-        let mut data = Vec::new();
-        match &self.data {
+        let (mut reader, wanted): (Box<dyn Read>, u64) = match &self.data {
             EntryData::ArchiveSlice { path, offset, size } => {
                 let mut file = BufReader::new(File::open(path)?);
                 file.seek(SeekFrom::Start(*offset))?;
-                file.take((*size).min(limit)).read_to_end(&mut data)?;
+                (Box::new(file), (*size).min(limit))
             }
             EntryData::ExternalFile(path) => {
-                BufReader::new(File::open(path)?)
-                    .take(limit)
-                    .read_to_end(&mut data)?;
+                let file = File::open(path)?;
+                let wanted = file.metadata()?.len().min(limit);
+                (Box::new(BufReader::new(file)), wanted)
             }
             EntryData::Memory(bytes) => {
-                data.extend_from_slice(&bytes[..bytes.len().min(limit as usize)])
+                let wanted = bytes
+                    .len()
+                    .min(usize::try_from(limit).unwrap_or(usize::MAX));
+                return Ok(bytes[..wanted].to_vec());
             }
-        }
+        };
+        let wanted = usize::try_from(wanted)
+            .map_err(|_| invalid("requested resource prefix is too large for this platform"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(wanted)
+            .map_err(|_| invalid("requested resource prefix is too large"))?;
+        data.resize(wanted, 0);
+        reader.read_exact(&mut data)?;
         Ok(data)
+    }
+
+    fn source_is(&self, output: &Path) -> io::Result<bool> {
+        let source = match &self.data {
+            EntryData::ArchiveSlice { path, .. } | EntryData::ExternalFile(path) => path,
+            EntryData::Memory(_) => return Ok(false),
+        };
+        if !output.exists() {
+            return Ok(false);
+        }
+        Ok(fs::canonicalize(source)? == fs::canonicalize(output)?)
     }
 }
 
@@ -290,6 +366,11 @@ impl Archive {
         if localized_size > MAX_LOCALIZED_STRING_TABLE_SIZE {
             return Err(invalid("localized string table is too large"));
         }
+        if language_count > MAX_LOCALIZED_STRINGS {
+            return Err(invalid(format!(
+                "localized string count exceeds safety limit ({MAX_LOCALIZED_STRINGS})"
+            )));
+        }
         if entry_count > MAX_ARCHIVE_ENTRIES {
             return Err(invalid(format!(
                 "archive contains more than {MAX_ARCHIVE_ENTRIES} resources"
@@ -317,18 +398,33 @@ impl Archive {
                 "localized string count exceeds the localized string table",
             ));
         }
-        check_range(
-            key_offset,
-            (entry_count as u64) * (name_len as u64 + 8),
+        let key_size = (entry_count as u64)
+            .checked_mul(name_len as u64 + 8)
+            .ok_or_else(|| invalid("archive key list is too large"))?;
+        let resource_size = (entry_count as u64)
+            .checked_mul(8)
+            .ok_or_else(|| invalid("archive resource list is too large"))?;
+        check_metadata_range(
+            localized_offset,
+            localized_size,
             file_len,
-            "key list",
+            HEADER_SIZE,
+            "localized strings",
         )?;
-        check_range(
+        check_metadata_range(key_offset, key_size, file_len, HEADER_SIZE, "key list")?;
+        check_metadata_range(
             resource_offset,
-            (entry_count as u64) * 8,
+            resource_size,
             file_len,
+            HEADER_SIZE,
             "resource list",
         )?;
+        let metadata_ranges = [
+            (localized_offset, localized_size, "localized strings"),
+            (key_offset, key_size, "key list"),
+            (resource_offset, resource_size, "resource list"),
+        ];
+        ensure_ranges_do_not_overlap(&metadata_ranges)?;
 
         input.seek(SeekFrom::Start(localized_offset))?;
         let mut localized = Vec::new();
@@ -337,6 +433,13 @@ impl Archive {
             .map_err(|_| invalid("localized string table is too large"))?;
         let localized_end = localized_offset + localized_size;
         for index in 0..language_count {
+            let record_start = input.stream_position()?;
+            if record_start
+                .checked_add(8)
+                .is_none_or(|end| end > localized_end)
+            {
+                return Err(invalid("localized string header exceeds its table"));
+            }
             let language_id = read_u32(&mut input)?;
             let declared_size = read_u32(&mut input)? as u64;
             let string_start = input.stream_position()?;
@@ -379,9 +482,13 @@ impl Archive {
             let mut name_bytes = vec![0; name_len];
             input.read_exact(&mut name_bytes)?;
             let end = name_bytes.iter().position(|b| *b == 0).unwrap_or(name_len);
-            let name = String::from_utf8_lossy(&name_bytes[..end])
+            let name = std::str::from_utf8(&name_bytes[..end])
+                .map_err(|_| invalid("archive resource name is not valid ASCII"))?
                 .trim_end()
                 .to_owned();
+            // NWN/NWN:EE pairs key and resource-list rows positionally. Its
+            // mounted ERF reader does not use this nominal resource ID, and
+            // real tooling likewise tolerates noncanonical values here.
             let _resource_id = read_u32(&mut input)?;
             let type_id = read_u16(&mut input)?;
             let _unused = read_u16(&mut input)?;
@@ -393,14 +500,29 @@ impl Archive {
         }
 
         input.seek(SeekFrom::Start(resource_offset))?;
+        let mut resource_ranges = Vec::new();
+        resource_ranges
+            .try_reserve(entry_count)
+            .map_err(|_| invalid("archive resource list is too large"))?;
+        for _ in 0..entry_count {
+            let offset = read_u32(&mut input)? as u64;
+            let size = read_u32(&mut input)? as u64;
+            check_range(offset, size, file_len, "resource data")?;
+            if size > 0
+                && (offset < HEADER_SIZE
+                    || metadata_ranges.iter().any(|(table_offset, table_size, _)| {
+                        ranges_overlap(offset, size, *table_offset, *table_size)
+                    }))
+            {
+                return Err(invalid("resource data overlaps archive metadata"));
+            }
+            resource_ranges.push((offset, size));
+        }
         let mut entries = Vec::new();
         entries
             .try_reserve(entry_count)
             .map_err(|_| invalid("archive resource list is too large"))?;
-        for key in keys {
-            let offset = read_u32(&mut input)? as u64;
-            let size = read_u32(&mut input)? as u64;
-            check_range(offset, size, file_len, "resource data")?;
+        for (key, (offset, size)) in keys.into_iter().zip(resource_ranges) {
             entries.push(Entry {
                 name: key.name,
                 type_id: key.type_id,
@@ -409,6 +531,7 @@ impl Archive {
                     offset,
                     size,
                 },
+                instance_id: next_entry_instance_id(),
                 model_compiled: OnceLock::new(),
             });
         }
@@ -434,7 +557,10 @@ impl Archive {
                 let _ = entry.model_compiled.set(compiled);
             }
         }
-        entries.sort_by_key(|e| (e.name.to_ascii_lowercase(), e.type_id));
+        // This stable sort retains key-table order among duplicate identities.
+        // Aurora lookup is first-entry-wins, while the complete Vec remains
+        // available for inspecting and round-tripping shadowed resources.
+        entries.sort_by_key(|e| (e.name.to_ascii_lowercase(), e.type_id, e.instance_id));
         Ok(Self {
             kind,
             version,
@@ -457,17 +583,28 @@ impl Archive {
             return Err(invalid("unsupported BIF version"));
         }
         let entry_count = read_u32(&mut input)? as usize;
-        let _fixed_resource_count = read_u32(&mut input)?;
+        let fixed_resource_count = read_u32(&mut input)?;
         let table_offset = read_u32(&mut input)? as u64;
         if entry_count > MAX_ARCHIVE_ENTRIES {
             return Err(invalid(format!(
                 "BIF contains more than {MAX_ARCHIVE_ENTRIES} resources"
             )));
         }
+        if fixed_resource_count != 0 {
+            return Err(invalid(
+                "BIF fixed-resource tables are not supported by this archive viewer",
+            ));
+        }
         let table_size = (entry_count as u64)
             .checked_mul(BIF_RESOURCE_ENTRY_SIZE)
             .ok_or_else(|| invalid("BIF resource table is too large"))?;
-        check_range(table_offset, table_size, file_len, "BIF resource table")?;
+        check_metadata_range(
+            table_offset,
+            table_size,
+            file_len,
+            BIF_HEADER_SIZE,
+            "BIF resource table",
+        )?;
 
         input.seek(SeekFrom::Start(table_offset))?;
         let mut entries = Vec::new();
@@ -487,6 +624,12 @@ impl Archive {
                 ));
             }
             check_range(offset, size, file_len, "BIF resource data")?;
+            if size > 0
+                && (offset < BIF_HEADER_SIZE
+                    || ranges_overlap(offset, size, table_offset, table_size))
+            {
+                return Err(invalid("BIF resource data overlaps archive metadata"));
+            }
             entries.push(Entry {
                 // Directly opened BIFs have no resrefs. Match NWN Explorer's
                 // stable synthetic naming scheme so resources can be viewed
@@ -498,11 +641,18 @@ impl Archive {
                     offset,
                     size,
                 },
+                instance_id: next_entry_instance_id(),
                 model_compiled: OnceLock::new(),
             });
         }
         populate_model_kind_cache(&mut input, &entries)?;
-        entries.sort_by_key(|entry| (entry.name.to_ascii_lowercase(), entry.type_id));
+        entries.sort_by_key(|entry| {
+            (
+                entry.name.to_ascii_lowercase(),
+                entry.type_id,
+                entry.instance_id,
+            )
+        });
         Ok(Self {
             kind: ArchiveKind::Bif,
             version: ArchiveVersion::V1_0,
@@ -517,17 +667,23 @@ impl Archive {
 
     #[cfg(test)]
     pub fn add_file(&mut self, path: impl AsRef<Path>) -> io::Result<bool> {
-        let entry = self.entry_from_file(path.as_ref())?;
+        let mut entry = self.entry_from_file(path.as_ref())?;
         let replacement = self.entries.iter().position(|existing| {
             existing.name.eq_ignore_ascii_case(&entry.name) && existing.type_id == entry.type_id
         });
         if let Some(index) = replacement {
+            entry.instance_id = self.entries[index].instance_id;
             self.entries[index] = entry;
         } else {
             self.entries.push(entry);
         }
-        self.entries
-            .sort_by_key(|entry| (entry.name.to_ascii_lowercase(), entry.type_id));
+        self.entries.sort_by_key(|entry| {
+            (
+                entry.name.to_ascii_lowercase(),
+                entry.type_id,
+                entry.instance_id,
+            )
+        });
         self.mark_resources_changed();
         Ok(replacement.is_some())
     }
@@ -541,6 +697,18 @@ impl Archive {
 
     pub fn incoming_entry_identity(entry: &Entry) -> (String, u16) {
         (entry.name.to_ascii_lowercase(), entry.type_id)
+    }
+
+    /// Iterates the engine-effective resource view.
+    ///
+    /// Aurora identifies resources by case-insensitive ResRef plus type and
+    /// keeps the first matching key-table entry. Shadowed duplicates remain in
+    /// `entries` so the explorer can inspect and preserve the physical archive.
+    pub fn effective_entries(&self) -> impl Iterator<Item = &Entry> {
+        let mut seen = HashSet::new();
+        self.entries
+            .iter()
+            .filter(move |entry| seen.insert((entry.name.to_ascii_lowercase(), entry.type_id)))
     }
 
     /// Adds or replaces one resource without sorting or bumping the view
@@ -557,7 +725,7 @@ impl Archive {
 
     pub fn add_prepared_entry_unsorted(
         &mut self,
-        entry: Entry,
+        mut entry: Entry,
         replacement_index: Option<usize>,
     ) -> io::Result<bool> {
         if let Some(index) = replacement_index {
@@ -569,6 +737,7 @@ impl Archive {
             {
                 return Err(invalid("bulk import replacement no longer matches"));
             }
+            entry.instance_id = existing.instance_id;
             *existing = entry;
             Ok(true)
         } else {
@@ -583,8 +752,13 @@ impl Archive {
     }
 
     pub fn finish_bulk_add(&mut self) {
-        self.entries
-            .sort_by_key(|entry| (entry.name.to_ascii_lowercase(), entry.type_id));
+        self.entries.sort_by_key(|entry| {
+            (
+                entry.name.to_ascii_lowercase(),
+                entry.type_id,
+                entry.instance_id,
+            )
+        });
         self.mark_resources_changed();
     }
 
@@ -621,38 +795,66 @@ impl Archive {
             name,
             type_id,
             data: EntryData::ExternalFile(path.to_path_buf()),
+            instance_id: next_entry_instance_id(),
             model_compiled: OnceLock::new(),
         })
     }
 
     #[cfg(test)]
-    pub fn merge(&mut self, other: &Archive) -> (usize, usize) {
+    pub fn merge(&mut self, other: &Archive) -> io::Result<(usize, usize)> {
         self.merge_entries(&other.entries)
     }
 
     pub fn merge_entries<'a>(
         &mut self,
         incoming_entries: impl IntoIterator<Item = &'a Entry>,
-    ) -> (usize, usize) {
+    ) -> io::Result<(usize, usize)> {
+        let mut incoming_seen = HashSet::new();
+        let incoming_entries = incoming_entries
+            .into_iter()
+            .filter(|entry| incoming_seen.insert(Self::incoming_entry_identity(entry)))
+            .collect::<Vec<_>>();
+        let mut lookup = HashMap::new();
+        lookup
+            .try_reserve(self.entries.len())
+            .map_err(|_| invalid("archive resource identity index is too large"))?;
+        for (index, entry) in self.entries.iter().enumerate() {
+            lookup
+                .entry(Self::incoming_entry_identity(entry))
+                .or_insert(index);
+        }
+        let distinct_additions = incoming_entries
+            .iter()
+            .map(|entry| Self::incoming_entry_identity(entry))
+            .filter(|key| !lookup.contains_key(key))
+            .collect::<HashSet<_>>()
+            .len();
+        if self.entries.len().saturating_add(distinct_additions) > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid(format!(
+                "archive entry count exceeds safety limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
+        }
         let mut added = 0;
         let mut replaced = 0;
         for incoming in incoming_entries {
-            if let Some(index) = self.entries.iter().position(|e| {
-                e.name.eq_ignore_ascii_case(&incoming.name) && e.type_id == incoming.type_id
-            }) {
-                self.entries[index] = incoming.clone();
+            let key = Self::incoming_entry_identity(incoming);
+            if let Some(index) = lookup.get(&key).copied() {
+                let mut replacement = incoming.clone();
+                replacement.instance_id = self.entries[index].instance_id;
+                self.entries[index] = replacement;
                 replaced += 1;
             } else {
+                lookup.insert(key, self.entries.len());
                 self.entries.push(incoming.clone());
                 added += 1;
             }
         }
         self.entries
-            .sort_by_key(|e| (e.name.to_ascii_lowercase(), e.type_id));
+            .sort_by_key(|e| (e.name.to_ascii_lowercase(), e.type_id, e.instance_id));
         if added + replaced > 0 {
             self.mark_resources_changed();
         }
-        (added, replaced)
+        Ok((added, replaced))
     }
 
     pub fn export_entry(&self, index: usize, output: impl AsRef<Path>) -> io::Result<()> {
@@ -665,10 +867,17 @@ impl Archive {
 
     pub fn extract_all(&self, directory: impl AsRef<Path>) -> io::Result<usize> {
         fs::create_dir_all(&directory)?;
-        for (index, entry) in self.entries.iter().enumerate() {
-            self.export_entry(index, directory.as_ref().join(entry.safe_filename()?))?;
-        }
-        Ok(self.entries.len())
+        let resources = self
+            .effective_entries()
+            .map(|entry| {
+                Ok((
+                    entry.clone(),
+                    directory.as_ref().join(entry.safe_filename()?),
+                ))
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        export_entries_parallel(&resources)?;
+        Ok(resources.len())
     }
 
     pub fn save(&mut self, output: impl AsRef<Path>) -> io::Result<()> {
@@ -676,39 +885,42 @@ impl Archive {
             return Err(invalid("BIF archives are read-only"));
         }
         let output = output.as_ref();
-        let existing_permissions = fs::metadata(output)
-            .ok()
-            .map(|metadata| metadata.permissions());
+        let existing_permissions = output_permissions(output);
         let parent = output.parent().unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let (mut temp, _recovery_record) = crate::save_cleanup::create_save_file(parent)?;
         self.write_to(temp.as_file_mut())?;
         temp.as_file_mut().sync_all()?;
+        apply_output_permissions(temp.as_file(), existing_permissions)?;
         temp.persist(output).map_err(|e| e.error)?;
         let _ = sync_directory(parent);
-        if let Some(permissions) = existing_permissions {
-            fs::set_permissions(output, permissions)?;
-        } else {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(output, fs::Permissions::from_mode(0o644))?;
-            }
-        }
         *self = Self::open(output)?;
         Ok(())
     }
 
     fn write_to(&self, file: &mut File) -> io::Result<()> {
         let count = self.entries.len();
-        if count > u32::MAX as usize {
-            return Err(invalid("too many resources"));
+        if count > MAX_ARCHIVE_ENTRIES {
+            return Err(invalid(format!(
+                "archive entry count exceeds safety limit ({MAX_ARCHIVE_ENTRIES})"
+            )));
         }
-        let localized_size: u64 = self
-            .localized
-            .iter()
-            .map(|s| 8 + s.bytes.len() as u64)
-            .sum();
+        if self.localized.len() > MAX_LOCALIZED_STRINGS {
+            return Err(invalid(format!(
+                "archive contains more than {MAX_LOCALIZED_STRINGS} localized strings"
+            )));
+        }
+        let localized_size = self.localized.iter().try_fold(0_u64, |total, string| {
+            u32::try_from(string.bytes.len())
+                .map_err(|_| invalid("a localized string exceeds 4 GiB"))?;
+            total
+                .checked_add(8)
+                .and_then(|value| value.checked_add(string.bytes.len() as u64))
+                .ok_or_else(|| invalid("localized string table is too large"))
+        })?;
+        if localized_size > MAX_LOCALIZED_STRING_TABLE_SIZE {
+            return Err(invalid("localized string table is too large"));
+        }
         let key_offset = HEADER_SIZE
             .checked_add(localized_size)
             .ok_or_else(|| invalid("archive is too large"))?;
@@ -718,10 +930,32 @@ impl Archive {
         let resource_offset = key_offset
             .checked_add(key_size)
             .ok_or_else(|| invalid("archive is too large"))?;
-        let data_offset = resource_offset
-            .checked_add((count as u64) * 8)
+        let resource_size = (count as u64)
+            .checked_mul(8)
             .ok_or_else(|| invalid("archive is too large"))?;
-        for value in [localized_size, key_offset, resource_offset, data_offset] {
+        let data_offset = resource_offset
+            .checked_add(resource_size)
+            .ok_or_else(|| invalid("archive is too large"))?;
+        let mut entry_sizes = Vec::new();
+        entry_sizes
+            .try_reserve_exact(count)
+            .map_err(|_| invalid("archive resource list is too large"))?;
+        let mut final_offset = data_offset;
+        for entry in &self.entries {
+            let size = entry.size()?;
+            u32::try_from(size).map_err(|_| invalid("a resource exceeds 4 GiB"))?;
+            final_offset = final_offset
+                .checked_add(size)
+                .ok_or_else(|| invalid("archive is too large"))?;
+            entry_sizes.push(size);
+        }
+        for value in [
+            localized_size,
+            key_offset,
+            resource_offset,
+            data_offset,
+            final_offset,
+        ] {
             u32::try_from(value).map_err(|_| invalid("ERF V1.x offsets cannot exceed 4 GiB"))?;
         }
 
@@ -749,6 +983,7 @@ impl Archive {
             output.write_all(&string.bytes)?;
         }
         for (id, entry) in self.entries.iter().enumerate() {
+            validate_archive_resource_name(&entry.name, self.version.name_len())?;
             let bytes = entry.name.as_bytes();
             let max = self.version.name_len();
             if bytes.len() > max {
@@ -764,8 +999,7 @@ impl Archive {
             write_u16(&mut output, 0)?;
         }
         let mut offset = data_offset;
-        for entry in &self.entries {
-            let size = entry.size()?;
+        for size in entry_sizes.iter().copied() {
             let offset32 =
                 u32::try_from(offset).map_err(|_| invalid("ERF V1.x archive exceeds 4 GiB"))?;
             let size32 = u32::try_from(size).map_err(|_| invalid("a resource exceeds 4 GiB"))?;
@@ -775,8 +1009,8 @@ impl Archive {
                 .checked_add(size)
                 .ok_or_else(|| invalid("archive is too large"))?;
         }
-        for entry in &self.entries {
-            entry.copy_to(&mut output)?;
+        for (entry, size) in self.entries.iter().zip(entry_sizes) {
+            entry.copy_exact_to(&mut output, size)?;
         }
         output.flush()
     }
@@ -785,6 +1019,19 @@ impl Archive {
 pub fn export_entries_parallel(resources: &[(Entry, PathBuf)]) -> io::Result<()> {
     if resources.is_empty() {
         return Ok(());
+    }
+    let mut destinations = HashSet::new();
+    destinations
+        .try_reserve(resources.len())
+        .map_err(|_| invalid("export destination index is too large"))?;
+    for (_, output) in resources {
+        let normalized = output.to_string_lossy().to_ascii_lowercase();
+        if !destinations.insert(normalized) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("multiple resources would overwrite {}", output.display()),
+            ));
+        }
     }
     let workers = std::thread::available_parallelism()
         .map(usize::from)
@@ -887,6 +1134,7 @@ fn sanitize_name(raw: &str, max: usize) -> io::Result<String> {
 fn validate_archive_resource_name(name: &str, max: usize) -> io::Result<()> {
     if name.is_empty()
         || name.len() > max
+        || !name.is_ascii()
         || name
             .chars()
             .any(|character| character.is_control() || matches!(character, '/' | '\\' | ':'))
@@ -897,12 +1145,103 @@ fn validate_archive_resource_name(name: &str, max: usize) -> io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(any(windows, test))]
+fn windows_export_name_is_safe(name: &str) -> bool {
+    if name
+        .bytes()
+        .any(|byte| matches!(byte, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+    {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or(name)
+        .trim_end_matches(['.', ' '])
+        .to_ascii_lowercase();
+    !matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        && !(stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'))
+}
+
+pub fn atomic_write_file(
+    output: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let parent = output.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let permissions = output_permissions(output);
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    write(temporary.as_file_mut())?;
+    temporary.as_file_mut().sync_all()?;
+    apply_output_permissions(temporary.as_file(), permissions)?;
+    temporary.persist(output).map_err(|error| error.error)?;
+    let _ = sync_directory(parent);
+    Ok(())
+}
+
+fn output_permissions(output: &Path) -> Option<fs::Permissions> {
+    fs::symlink_metadata(output)
+        .ok()
+        .filter(|metadata| metadata.file_type().is_file())
+        .map(|metadata| metadata.permissions())
+}
+
+fn apply_output_permissions(file: &File, permissions: Option<fs::Permissions>) -> io::Result<()> {
+    if let Some(permissions) = permissions {
+        file.set_permissions(permissions)
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
+    }
+}
+
 fn check_range(offset: u64, size: u64, file_len: u64, label: &str) -> io::Result<()> {
     if offset.checked_add(size).is_none_or(|end| end > file_len) {
         Err(invalid(format!("{label} lies outside the file")))
     } else {
         Ok(())
     }
+}
+
+fn check_metadata_range(
+    offset: u64,
+    size: u64,
+    file_len: u64,
+    header_size: u64,
+    label: &str,
+) -> io::Result<()> {
+    check_range(offset, size, file_len, label)?;
+    if size > 0 && offset < header_size {
+        return Err(invalid(format!("{label} overlaps the archive header")));
+    }
+    Ok(())
+}
+
+fn ensure_ranges_do_not_overlap(ranges: &[(u64, u64, &str)]) -> io::Result<()> {
+    for (index, (offset, size, label)) in ranges.iter().enumerate() {
+        for (other_offset, other_size, other_label) in &ranges[index + 1..] {
+            if ranges_overlap(*offset, *size, *other_offset, *other_size) {
+                return Err(invalid(format!("{label} overlaps the {other_label} table")));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ranges_overlap(left_offset: u64, left_size: u64, right_offset: u64, right_size: u64) -> bool {
+    if left_size == 0 || right_size == 0 {
+        return false;
+    }
+    let left_end = left_offset.saturating_add(left_size);
+    let right_end = right_offset.saturating_add(right_size);
+    left_offset < right_end && right_offset < left_end
 }
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
@@ -946,6 +1285,7 @@ mod tests {
             name: "sample".into(),
             type_id: 0x07e1,
             data: EntryData::Memory(b"2DA V2.0\n".to_vec()),
+            instance_id: next_entry_instance_id(),
             model_compiled: OnceLock::new(),
         });
         archive.save(&output).unwrap();
@@ -955,6 +1295,39 @@ mod tests {
         let extracted = dir.path().join("sample.2da");
         loaded.export_entry(0, &extracted).unwrap();
         assert_eq!(fs::read(extracted).unwrap(), b"2DA V2.0\n");
+    }
+
+    #[test]
+    fn round_trips_v11_names_and_zero_resource_archives() {
+        let directory = tempfile::tempdir().unwrap();
+        let v11_path = directory.path().join("nwn2.erf");
+        let mut v11 = Archive::new(ArchiveKind::Erf, ArchiveVersion::V1_1);
+        v11.entries.push(Entry {
+            name: "resource_name_longer_than_16".into(),
+            type_id: 0x000a,
+            data: EntryData::Memory(Vec::new()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        });
+        v11.save(&v11_path).unwrap();
+        let loaded = Archive::open(v11_path).unwrap();
+        assert_eq!(loaded.version, ArchiveVersion::V1_1);
+        assert_eq!(loaded.entries[0].name, "resource_name_longer_than_16");
+
+        let empty_path = directory.path().join("empty.hak");
+        let mut empty = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        empty.save(&empty_path).unwrap();
+        assert!(Archive::open(empty_path).unwrap().entries.is_empty());
+    }
+
+    #[test]
+    fn sav_uses_and_recognizes_the_real_mod_signature() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("save.sav");
+        let mut archive = Archive::new(ArchiveKind::Sav, ArchiveVersion::V1_0);
+        archive.save(&path).unwrap();
+        assert_eq!(&fs::read(&path).unwrap()[..4], b"MOD ");
+        assert_eq!(Archive::open(path).unwrap().kind, ArchiveKind::Sav);
     }
 
     #[test]
@@ -992,6 +1365,62 @@ mod tests {
     }
 
     #[test]
+    fn rejects_table_and_resource_ranges_beyond_eof() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ranges.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.entries.push(Entry {
+            name: "sample".into(),
+            type_id: 0x000a,
+            data: EntryData::Memory(b"data".to_vec()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        });
+        archive.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let mut bytes = original.clone();
+        bytes[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            Archive::open(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("outside")
+        );
+
+        let mut bytes = original;
+        let resource_table = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        bytes[resource_table + 4..resource_table + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            Archive::open(path)
+                .unwrap_err()
+                .to_string()
+                .contains("outside")
+        );
+    }
+
+    #[test]
+    fn rejects_unimplemented_fixed_bif_resources_explicitly() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("fixed.bif");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"BIFFV1  ");
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        bytes.extend_from_slice(&20_u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        assert!(
+            Archive::open(path)
+                .unwrap_err()
+                .to_string()
+                .contains("fixed-resource")
+        );
+    }
+
+    #[test]
     fn accepts_legacy_erf_tool_localized_length() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.hak");
@@ -1026,6 +1455,25 @@ mod tests {
     }
 
     #[test]
+    fn rejects_localized_payloads_that_consume_a_later_record_header() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("localized-records.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.localized.push(LocalizedString {
+            language_id: 1,
+            bytes: Vec::new(),
+        });
+        archive.save(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let localized_size = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        bytes[164..168].copy_from_slice(&(localized_size - 8).to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let error = Archive::open(path).unwrap_err();
+        assert!(error.to_string().contains("header exceeds"), "{error}");
+    }
+
+    #[test]
     fn rejects_unsafe_resource_names_before_they_can_escape_extraction() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("unsafe-name.hak");
@@ -1034,6 +1482,7 @@ mod tests {
             name: "sample".into(),
             type_id: 0x000a,
             data: EntryData::Memory(b"test".to_vec()),
+            instance_id: next_entry_instance_id(),
             model_compiled: OnceLock::new(),
         });
         archive.save(&path).unwrap();
@@ -1064,10 +1513,21 @@ mod tests {
             name: "../escape".into(),
             type_id: 0x000a,
             data: EntryData::Memory(b"must not escape".to_vec()),
+            instance_id: next_entry_instance_id(),
             model_compiled: OnceLock::new(),
         });
         assert!(archive.extract_all(&output).is_err());
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn windows_export_names_reject_devices_and_invalid_characters() {
+        for name in ["con", "NUL.data", "com1", "lpt9.extra", "bad?name"] {
+            assert!(!windows_export_name_is_safe(name));
+        }
+        for name in ["console", "com0", "lpt10", "cat_range_+1"] {
+            assert!(windows_export_name_is_safe(name));
+        }
     }
 
     #[test]
@@ -1144,7 +1604,7 @@ mod tests {
         let texture = dir.path().join("sample.dds");
         fs::write(&texture, b"DDS test").unwrap();
         other.add_file(&texture).unwrap();
-        assert_eq!(archive.merge(&other), (1, 0));
+        assert_eq!(archive.merge(&other).unwrap(), (1, 0));
         assert_eq!(archive.view_key(), (identity, revision + 3));
     }
 
@@ -1182,6 +1642,7 @@ mod tests {
                     name: format!("item{index}"),
                     type_id: 0x000a,
                     data: EntryData::Memory(index.to_le_bytes().to_vec()),
+                    instance_id: next_entry_instance_id(),
                     model_compiled: OnceLock::new(),
                 };
                 let path = output.path().join(format!("item{index}.txt"));
@@ -1192,5 +1653,303 @@ mod tests {
         for (index, (_, path)) in resources.iter().enumerate() {
             assert_eq!(fs::read(path).unwrap(), index.to_le_bytes());
         }
+    }
+
+    #[test]
+    fn resource_ids_are_compatibility_metadata_for_nwn_positional_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("noncanonical-ids.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        for (name, payload) in [("first", b"one".as_slice()), ("second", b"two".as_slice())] {
+            archive.entries.push(Entry {
+                name: name.into(),
+                type_id: 0x000a,
+                data: EntryData::Memory(payload.to_vec()),
+                instance_id: next_entry_instance_id(),
+                model_compiled: OnceLock::new(),
+            });
+        }
+        archive.save(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let key_offset = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        bytes[key_offset + 16..key_offset + 20].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes[key_offset + 24 + 16..key_offset + 24 + 20].copy_from_slice(&0_u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = Archive::open(path).unwrap();
+        let first = loaded
+            .entries
+            .iter()
+            .find(|entry| entry.name == "first")
+            .unwrap();
+        let second = loaded
+            .entries
+            .iter()
+            .find(|entry| entry.name == "second")
+            .unwrap();
+        assert_eq!(first.read_prefix(16).unwrap(), b"one");
+        assert_eq!(second.read_prefix(16).unwrap(), b"two");
+    }
+
+    #[test]
+    fn same_resref_with_different_resource_types_remains_distinct() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("same-resref.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        for (type_id, payload) in [(0x000a, b"text".as_slice()), (0x07d2, b"model".as_slice())] {
+            archive.entries.push(Entry {
+                name: "shared".into(),
+                type_id,
+                data: EntryData::Memory(payload.to_vec()),
+                instance_id: next_entry_instance_id(),
+                model_compiled: OnceLock::new(),
+            });
+        }
+        archive.save(&path).unwrap();
+
+        let loaded = Archive::open(path).unwrap();
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.effective_entries().count(), 2);
+        assert!(
+            loaded
+                .entries
+                .iter()
+                .any(|entry| entry.filename() == "shared.txt")
+        );
+        assert!(
+            loaded
+                .entries
+                .iter()
+                .any(|entry| entry.filename() == "shared.mdl")
+        );
+    }
+
+    #[test]
+    fn duplicate_resource_keys_preserve_entries_but_use_first_wins_effectively() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("duplicates.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        for (name, payload) in [
+            ("WSwDg_b_011", b"first".as_slice()),
+            ("wswdg_b_011", b"second".as_slice()),
+        ] {
+            archive.entries.push(Entry {
+                name: name.into(),
+                type_id: 0x07d2,
+                data: EntryData::Memory(payload.to_vec()),
+                instance_id: next_entry_instance_id(),
+                model_compiled: OnceLock::new(),
+            });
+        }
+        archive.save(&path).unwrap();
+
+        let mut loaded = Archive::open(&path).unwrap();
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.effective_entries().count(), 1);
+        assert_eq!(loaded.entries[0].read_prefix(16).unwrap(), b"first");
+        assert_eq!(loaded.entries[1].read_prefix(16).unwrap(), b"second");
+
+        let extracted = directory.path().join("extracted");
+        assert_eq!(loaded.extract_all(&extracted).unwrap(), 1);
+        assert_eq!(
+            fs::read(extracted.join("WSwDg_b_011.mdl")).unwrap(),
+            b"first"
+        );
+
+        let mut merged = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        assert_eq!(merged.merge_entries(&loaded.entries).unwrap(), (1, 0));
+        assert_eq!(merged.entries.len(), 1);
+        assert_eq!(merged.entries[0].read_prefix(16).unwrap(), b"first");
+
+        let replacement = Entry {
+            name: "wswdg_b_011".into(),
+            type_id: 0x07d2,
+            data: EntryData::Memory(b"replacement".to_vec()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        };
+        let mut edited = loaded.clone();
+        assert_eq!(edited.merge_entries([&replacement]).unwrap(), (0, 1));
+        assert_eq!(edited.entries[0].read_prefix(16).unwrap(), b"replacement");
+        assert_eq!(edited.entries[1].read_prefix(16).unwrap(), b"second");
+
+        let round_trip = directory.path().join("round-trip.hak");
+        loaded.save(&round_trip).unwrap();
+        assert_eq!(loaded.entries.len(), 2);
+        assert_eq!(loaded.entries[0].read_prefix(16).unwrap(), b"first");
+        assert_eq!(loaded.entries[1].read_prefix(16).unwrap(), b"second");
+    }
+
+    #[test]
+    fn tolerates_nonzero_unused_key_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("unused-field.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.entries.push(Entry {
+            name: "sample".into(),
+            type_id: 0x000a,
+            data: EntryData::Memory(Vec::new()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        });
+        archive.save(&path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let key_offset = u32::from_le_bytes(bytes[24..28].try_into().unwrap()) as usize;
+        bytes[key_offset + 22..key_offset + 24].copy_from_slice(&0x1234_u16.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        assert_eq!(Archive::open(path).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn rejects_metadata_and_payload_ranges_that_overlap_archive_structures() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("overlap.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.entries.push(Entry {
+            name: "sample".into(),
+            type_id: 0x000a,
+            data: EntryData::Memory(b"payload".to_vec()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        });
+        archive.save(&path).unwrap();
+        let original = fs::read(&path).unwrap();
+
+        let mut bytes = original.clone();
+        bytes[24..28].copy_from_slice(&0_u32.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            Archive::open(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("header")
+        );
+
+        let mut bytes = original;
+        let resource_table = u32::from_le_bytes(bytes[28..32].try_into().unwrap()) as usize;
+        let key_table = u32::from_le_bytes(bytes[24..28].try_into().unwrap());
+        bytes[resource_table..resource_table + 4].copy_from_slice(&key_table.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+        assert!(
+            Archive::open(path)
+                .unwrap_err()
+                .to_string()
+                .contains("resource data overlaps")
+        );
+    }
+
+    #[test]
+    fn zero_length_and_unknown_resources_round_trip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("zero.hak");
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.entries.push(Entry {
+            name: "unknown".into(),
+            type_id: 0xbeef,
+            data: EntryData::Memory(Vec::new()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        });
+        archive.save(&path).unwrap();
+        let loaded = Archive::open(path).unwrap();
+        assert_eq!(loaded.entries[0].size().unwrap(), 0);
+        assert_eq!(loaded.entries[0].extension(), "type_beef");
+        assert!(loaded.entries[0].read_prefix(16).unwrap().is_empty());
+    }
+
+    #[test]
+    fn truncated_sources_fail_without_replacing_an_existing_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.bin");
+        let output = directory.path().join("output.txt");
+        fs::write(&source, b"short").unwrap();
+        fs::write(&output, b"keep").unwrap();
+        let entry = Entry {
+            name: "sample".into(),
+            type_id: 0x000a,
+            data: EntryData::ArchiveSlice {
+                path: source,
+                offset: 0,
+                size: 10,
+            },
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        };
+
+        assert_eq!(
+            entry.export_to(&output).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(fs::read(output).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn export_refuses_to_replace_its_source_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("sample.txt");
+        fs::write(&source, b"source").unwrap();
+        let archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let entry = archive.prepare_incoming_file(&source).unwrap();
+
+        assert_eq!(
+            entry.export_to(&source).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(fs::read(source).unwrap(), b"source");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_replaces_a_destination_symlink_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let outside = directory.path().join("outside.txt");
+        let output = directory.path().join("output.txt");
+        fs::write(&outside, b"outside").unwrap();
+        symlink(&outside, &output).unwrap();
+        let entry = Entry {
+            name: "sample".into(),
+            type_id: 0x000a,
+            data: EntryData::Memory(b"exported".to_vec()),
+            instance_id: next_entry_instance_id(),
+            model_compiled: OnceLock::new(),
+        };
+
+        entry.export_to(&output).unwrap();
+        assert!(
+            !fs::symlink_metadata(&output)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(output).unwrap(), b"exported");
+        assert_eq!(fs::read(outside).unwrap(), b"outside");
+    }
+
+    #[test]
+    fn bulk_export_rejects_colliding_generated_filenames() {
+        let directory = tempfile::tempdir().unwrap();
+        let resources = [0x0821, 0x0fa7]
+            .into_iter()
+            .map(|type_id| {
+                (
+                    Entry {
+                        name: "same".into(),
+                        type_id,
+                        data: EntryData::Memory(Vec::new()),
+                        instance_id: next_entry_instance_id(),
+                        model_compiled: OnceLock::new(),
+                    },
+                    directory.path().join("same.jpg"),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            export_entries_parallel(&resources).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert!(!directory.path().join("same.jpg").exists());
     }
 }

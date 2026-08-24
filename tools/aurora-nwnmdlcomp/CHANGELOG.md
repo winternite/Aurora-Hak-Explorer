@@ -1,6 +1,11 @@
 # Changelog
 
-## 0.1.1 - 2026-07-22
+## 0.1.2 — 2026-08-24
+
+- Make the no-overwrite output guarantee race-free by using an atomic
+  no-clobber persist operation whenever `--force` is absent.
+
+## 0.1.1 — 2026-07-22
 
 - Resolve render hints from sibling MTR resources during compile and convert
   operations so tangent-space data is generated when the hint is external.

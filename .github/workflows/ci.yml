@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  application:
+    name: Application (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust components
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test (Linux session bus)
+        if: runner.os == 'Linux'
+        run: dbus-run-session -- cargo test --locked --all-targets
+      - name: Test (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --all-targets
+      - name: Build release
+        run: cargo build --locked --release
+
+  model-compiler:
+    name: Bundled model compiler source
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tools/aurora-nwnmdlcomp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2026-07-17 --profile minimal --component rustfmt,clippy
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Test
+        run: cargo test --locked --all-targets
+      - name: Build release
+        run: cargo build --locked --release
+
+  repository-checks:
+    name: Repository checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check packaging scripts
+        run: bash -n packaging/*.sh
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit application dependencies
+        run: cargo audit --deny warnings
+      - name: Audit model compiler dependencies
+        working-directory: tools/aurora-nwnmdlcomp
+        run: cargo audit --deny warnings

@@ -433,9 +433,6 @@ fn expand_inputs(arguments: &[PathBuf]) -> Result<Vec<PathBuf>> {
 }
 
 fn atomic_write(path: &Path, data: &[u8], force: bool) -> Result<()> {
-    if path.exists() && !force {
-        bail!("output exists (use --force): {}", path.display());
-    }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent).with_context(|| format!("failed to create {}", parent.display()))?;
     let mut temporary = NamedTempFile::new_in(parent)
@@ -447,9 +444,18 @@ fn atomic_write(path: &Path, data: &[u8], force: bool) -> Result<()> {
         .as_file()
         .sync_all()
         .with_context(|| format!("failed to sync temporary output for {}", path.display()))?;
-    temporary
-        .persist(path)
-        .map_err(|error| anyhow!("failed to persist {}: {}", path.display(), error.error))?;
+    let persisted = if force {
+        temporary.persist(path)
+    } else {
+        temporary.persist_noclobber(path)
+    };
+    persisted.map_err(|error| {
+        if !force && error.error.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow!("output exists (use --force): {}", path.display())
+        } else {
+            anyhow!("failed to persist {}: {}", path.display(), error.error)
+        }
+    })?;
     Ok(())
 }
 
@@ -481,7 +487,7 @@ fn finish_failures(failures: &[anyhow::Error]) -> Result<()> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{compiled_name, expand_inputs};
+    use super::{atomic_write, compiled_name, expand_inputs};
 
     #[test]
     fn derives_non_destructive_output_names() {
@@ -497,6 +503,23 @@ mod tests {
         let path = directory.path().join("mesh[old].mdl");
         std::fs::write(&path, b"model")?;
         assert_eq!(expand_inputs(&[PathBuf::from(&path)])?, vec![path]);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_output_does_not_clobber_without_force() -> anyhow::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("model.mdl");
+        std::fs::write(&path, b"original")?;
+
+        let Err(error) = atomic_write(&path, b"replacement", false) else {
+            anyhow::bail!("no-force write unexpectedly replaced an existing output");
+        };
+        assert!(error.to_string().contains("use --force"));
+        assert_eq!(std::fs::read(&path)?, b"original");
+
+        atomic_write(&path, b"replacement", true)?;
+        assert_eq!(std::fs::read(path)?, b"replacement");
         Ok(())
     }
 }

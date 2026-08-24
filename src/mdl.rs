@@ -10,9 +10,11 @@ const MODEL_HEADER_SIZE: usize = 0x00e8;
 const NODE_HEADER_SIZE: usize = 0x0070;
 const MESH_HEADER_SIZE: usize = 0x0270;
 const MAX_NODES: usize = 100_000;
+const MAX_NODE_EDGES: usize = 1_000_000;
 const MAX_VERTICES: usize = 4_000_000;
 const MAX_FACES: usize = 4_000_000;
 const MAX_CONTROLLER_KEYS: usize = 4_000_000;
+const MAX_ASCII_LINE_BYTES: usize = 64 * 1024;
 const HAS_MESH: u32 = 0x20;
 
 #[derive(Clone, Debug)]
@@ -461,7 +463,7 @@ fn parse_binary(bytes: &[u8]) -> Result<Document, String> {
     };
     let supermodel = read_string(model, 0xa8, 64)?;
     let animation_scale = read_f32(model, 0xa4)?;
-    let ignore_fog = read_u8(model, 0x73)? == 0;
+    let ignore_fog = read_u8(model, 0x73)? != 0;
     let mut nodes = Vec::new();
     let mut visited = BTreeSet::new();
     let mut budget = ParseBudget::default();
@@ -480,6 +482,12 @@ fn parse_binary(bytes: &[u8]) -> Result<Document, String> {
                 .try_reserve(1)
                 .map_err(|_| "The model node list could not be allocated".to_owned())?;
             nodes.push(node);
+            claim_budget(
+                &mut budget.node_edges,
+                children.len(),
+                MAX_NODE_EDGES,
+                "node child references",
+            )?;
             pending
                 .try_reserve(children.len())
                 .map_err(|_| "The model traversal queue could not be allocated".to_owned())?;
@@ -507,6 +515,7 @@ fn parse_binary(bytes: &[u8]) -> Result<Document, String> {
 
 #[derive(Default)]
 struct ParseBudget {
+    node_edges: usize,
     vertices: usize,
     faces: usize,
     controller_keys: usize,
@@ -598,7 +607,7 @@ fn parse_binary_node(
             }
         }
         let tvert_offset = read_u32(model, offset + 0x234)?;
-        if tvert_offset != u32::MAX && vertex_count > 0 {
+        if tvert_offset != u32::MAX && !node.vertices.is_empty() {
             checked(
                 raw,
                 tvert_offset as usize,
@@ -616,7 +625,7 @@ fn parse_binary_node(
             }
         }
         let normal_offset = read_u32(model, offset + 0x244)?;
-        if normal_offset != u32::MAX && vertex_count > 0 {
+        if normal_offset != u32::MAX && !node.vertices.is_empty() {
             checked(
                 raw,
                 normal_offset as usize,
@@ -712,17 +721,29 @@ fn read_render_faces(
         pointer_count * 4,
         "render index pointers",
     )?;
-    let mut faces = Vec::new();
+    let mut groups = Vec::new();
+    groups
+        .try_reserve_exact(group_count)
+        .map_err(|_| "The model render group list could not be allocated".to_owned())?;
+    let mut triangle_count = 0usize;
     for group in 0..group_count {
         let index_count = read_u32(model, counts_offset + group * 4)? as usize;
         if index_count > MAX_FACES.saturating_mul(3) {
             return Err("A model mesh contains too many render indices".into());
         }
         let raw_offset = read_u32(model, pointers_offset + group * 4)? as usize;
-        checked(raw, raw_offset, index_count * 2, "render indices")?;
-        faces
-            .try_reserve(index_count / 3)
-            .map_err(|_| "The model render face list could not be allocated".to_owned())?;
+        let byte_count = index_count
+            .checked_mul(2)
+            .ok_or_else(|| "A model render index range overflows".to_owned())?;
+        checked(raw, raw_offset, byte_count, "render indices")?;
+        triangle_count = checked_render_triangle_total(triangle_count, index_count)?;
+        groups.push((raw_offset, index_count));
+    }
+    let mut faces = Vec::new();
+    faces
+        .try_reserve_exact(triangle_count)
+        .map_err(|_| "The model render face list could not be allocated".to_owned())?;
+    for (raw_offset, index_count) in groups {
         for triangle in (0..index_count.saturating_sub(2)).step_by(3) {
             let vertices = [
                 read_u16(raw, raw_offset + triangle * 2)? as u32,
@@ -742,6 +763,13 @@ fn read_render_faces(
         }
     }
     Ok(faces)
+}
+
+fn checked_render_triangle_total(total: usize, index_count: usize) -> Result<usize, String> {
+    total
+        .checked_add(index_count / 3)
+        .filter(|count| *count <= MAX_FACES)
+        .ok_or_else(|| "A model mesh contains too many render faces".to_owned())
 }
 
 fn read_controllers(
@@ -773,14 +801,26 @@ fn read_controllers(
     for index in 0..keys_count {
         let key = keys_offset + index * 12;
         let kind = read_i32(model, key)?;
-        let value_offset = read_i16(model, key + 8)?;
-        if value_offset < 0 {
+        let value_offset = read_u16(model, key + 8)?;
+        let value_index = value_offset as usize;
+        let component_count = match kind {
+            8 => 3,
+            20 => 4,
+            36 => 1,
+            _ => continue,
+        };
+        if value_index
+            .checked_add(component_count)
+            .is_none_or(|end| end > data_count)
+        {
             continue;
         }
-        let value = data_offset + value_offset as usize * 4;
+        let value = data_offset
+            .checked_add(value_index.saturating_mul(4))
+            .ok_or_else(|| "The controller data offset overflows".to_owned())?;
         match kind {
-            8 if value + 12 <= model.len() => node.position = read_vec3(model, value)?,
-            20 if value + 16 <= model.len() => {
+            8 => node.position = read_vec3(model, value)?,
+            20 => {
                 node.orientation = [
                     read_f32(model, value)?,
                     read_f32(model, value + 4)?,
@@ -788,7 +828,7 @@ fn read_controllers(
                     read_f32(model, value + 12)?,
                 ]
             }
-            36 if value + 4 <= model.len() => node.scale = read_f32(model, value)?,
+            36 => node.scale = read_f32(model, value)?,
             _ => {}
         }
     }
@@ -808,9 +848,13 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
     let mut nodes = Vec::new();
     let mut current: Option<Node> = None;
     let mut total_vertices = 0usize;
+    let mut total_tverts = 0usize;
     let mut total_faces = 0usize;
     let mut lines = text.lines().peekable();
     while let Some(line) = lines.next() {
+        if line.len() > MAX_ASCII_LINE_BYTES {
+            return Err("An ASCII MDL line exceeds the safe length limit".into());
+        }
         let values: Vec<&str> = line.split_whitespace().collect();
         if values.is_empty() || values[0].starts_with('#') {
             continue;
@@ -882,8 +926,16 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
                     "diffuse" if values.len() >= 4 => node.diffuse = parse_vec3(&values[1..4])?,
                     "specular" if values.len() >= 4 => node.specular = parse_vec3(&values[1..4])?,
                     "shininess" if values.len() >= 2 => node.shininess = parse_float(values[1])?,
-                    "shadow" if values.len() >= 2 => node.shadow = values[1].parse().unwrap_or(1),
-                    "render" if values.len() >= 2 => node.render = values[1].parse().unwrap_or(1),
+                    "shadow" if values.len() >= 2 => {
+                        node.shadow = values[1]
+                            .parse()
+                            .map_err(|_| format!("Invalid MDL integer: {}", values[1]))?
+                    }
+                    "render" if values.len() >= 2 => {
+                        node.render = values[1]
+                            .parse()
+                            .map_err(|_| format!("Invalid MDL integer: {}", values[1]))?
+                    }
                     "bitmap" if values.len() >= 2 => node.bitmap = Some(values[1].to_owned()),
                     "materialname" if values.len() >= 2 => {
                         node.material_name = Some(values[1].to_owned())
@@ -896,12 +948,18 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
                             .map_err(|_| "The model vertex list could not be allocated")?;
                         for _ in 0..count {
                             let row = lines.next().ok_or("The ASCII vertex list is incomplete")?;
+                            if row.len() > MAX_ASCII_LINE_BYTES {
+                                return Err(
+                                    "An ASCII MDL line exceeds the safe length limit".into()
+                                );
+                            }
                             let row: Vec<&str> = row.split_whitespace().collect();
                             node.vertices.push(parse_vec3(&row)?);
                         }
                     }
                     "tverts" if values.len() >= 2 => {
                         let count = parse_count(values[1], MAX_VERTICES)?;
+                        claim_budget(&mut total_tverts, count, MAX_VERTICES, "texture vertices")?;
                         node.tverts
                             .try_reserve(count)
                             .map_err(|_| "The model texture coordinates could not be allocated")?;
@@ -909,6 +967,11 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
                             let row = lines
                                 .next()
                                 .ok_or("The ASCII texture vertex list is incomplete")?;
+                            if row.len() > MAX_ASCII_LINE_BYTES {
+                                return Err(
+                                    "An ASCII MDL line exceeds the safe length limit".into()
+                                );
+                            }
                             let row: Vec<&str> = row.split_whitespace().collect();
                             if row.len() < 2 {
                                 return Err("An ASCII texture vertex is incomplete".into());
@@ -925,6 +988,11 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
                             .map_err(|_| "The model face list could not be allocated")?;
                         for _ in 0..count {
                             let row = lines.next().ok_or("The ASCII face list is incomplete")?;
+                            if row.len() > MAX_ASCII_LINE_BYTES {
+                                return Err(
+                                    "An ASCII MDL line exceeds the safe length limit".into()
+                                );
+                            }
                             let row: Vec<&str> = row.split_whitespace().collect();
                             if row.len() < 3 {
                                 return Err("An ASCII face is incomplete".into());
@@ -972,6 +1040,23 @@ fn parse_ascii(bytes: &[u8]) -> Result<Document, String> {
 fn push_ascii_node(nodes: &mut Vec<Node>, node: Node) -> Result<(), String> {
     if nodes.len() >= MAX_NODES {
         return Err("The model contains too many nodes".into());
+    }
+    for face in &node.faces {
+        if face
+            .vertices
+            .iter()
+            .any(|index| *index as usize >= node.vertices.len())
+        {
+            return Err("An ASCII face references a missing vertex".into());
+        }
+        if !node.tverts.is_empty()
+            && face
+                .texture_vertices
+                .iter()
+                .any(|index| *index as usize >= node.tverts.len())
+        {
+            return Err("An ASCII face references a missing texture vertex".into());
+        }
     }
     nodes
         .try_reserve(1)
@@ -1082,12 +1167,6 @@ fn read_u16(bytes: &[u8], offset: usize) -> Result<u16, String> {
         bytes[offset..offset + 2].try_into().unwrap(),
     ))
 }
-fn read_i16(bytes: &[u8], offset: usize) -> Result<i16, String> {
-    checked(bytes, offset, 2, "integer")?;
-    Ok(i16::from_le_bytes(
-        bytes[offset..offset + 2].try_into().unwrap(),
-    ))
-}
 fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, String> {
     checked(bytes, offset, 4, "integer")?;
     Ok(u32::from_le_bytes(
@@ -1125,9 +1204,13 @@ fn read_string(bytes: &[u8], offset: usize, length: usize) -> Result<String, Str
     Ok(String::from_utf8_lossy(&field[..end]).trim().to_owned())
 }
 fn parse_float(value: &str) -> Result<f32, String> {
-    value
+    let parsed = value
         .parse::<f32>()
-        .map_err(|_| format!("Invalid MDL number: {value}"))
+        .map_err(|_| format!("Invalid MDL number: {value}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("Invalid non-finite MDL number: {value}"));
+    }
+    Ok(parsed)
 }
 fn parse_vec3(values: &[&str]) -> Result<[f32; 3], String> {
     if values.len() < 3 {
@@ -1181,6 +1264,44 @@ mod tests {
     fn rejects_truncated_binary_models() {
         assert!(parse_scene(&[0; 12]).is_err());
         assert!(decompile(&[0; 12]).is_err());
+    }
+
+    #[test]
+    fn decompiles_binary_ignorefog_without_inverting_it() {
+        let mut bytes = vec![0_u8; HEADER_SIZE + MODEL_HEADER_SIZE];
+        bytes[4..8].copy_from_slice(&(MODEL_HEADER_SIZE as u32).to_le_bytes());
+        bytes[HEADER_SIZE + 0x73] = 1;
+
+        let text = decompile(&bytes).unwrap();
+        assert!(text.lines().any(|line| line.trim() == "ignorefog 1"));
+    }
+
+    #[test]
+    fn render_face_budget_is_aggregate_across_groups() {
+        let first = checked_render_triangle_total(0, MAX_FACES * 3).unwrap();
+        assert!(checked_render_triangle_total(first, 3).is_err());
+    }
+
+    #[test]
+    fn node_child_reference_budget_is_aggregate() {
+        let mut total = 0;
+        claim_budget(
+            &mut total,
+            MAX_NODE_EDGES,
+            MAX_NODE_EDGES,
+            "node child references",
+        )
+        .unwrap();
+        assert!(claim_budget(&mut total, 1, MAX_NODE_EDGES, "node child references").is_err());
+    }
+
+    #[test]
+    fn rejects_nonfinite_ascii_numbers_and_invalid_face_indices() {
+        let nonfinite = b"newmodel bad\nsetanimationscale NaN\nbeginmodelgeom bad\nendmodelgeom bad\ndonemodel bad\n";
+        assert!(parse_scene(nonfinite).is_err());
+
+        let bad_face = b"newmodel bad\nbeginmodelgeom bad\nnode trimesh mesh\n verts 1\n 0 0 0\n faces 1\n 0 1 2 1 0 0 0 0\nendnode\nendmodelgeom bad\ndonemodel bad\n";
+        assert!(parse_scene(bad_face).is_err());
     }
 
     #[test]

@@ -40,6 +40,8 @@ const MAX_INTERNAL_DRAG_ORIGINS: usize = 16;
 const MAX_MODEL_PREVIEW_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_MODEL_RENDER_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_MATERIAL_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_MODEL_DEPENDENCIES: usize = 4_096;
+const MAX_STAGED_MODEL_DEPENDENCY_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MODEL_VIEWPORT_FACES: usize = 100_000;
 const MAX_INTERACTIVE_MODEL_VIEWPORT_FACES: usize = 25_000;
 const MAX_EXTRACTED_MODEL_STRINGS: usize = 2_000;
@@ -47,6 +49,7 @@ const IMPORT_MIN_FILES_PER_FRAME: usize = 256;
 const IMPORT_MAX_FILES_PER_FRAME: usize = 4096;
 const IMPORT_FRAME_BUDGET: Duration = Duration::from_millis(8);
 const MAX_DROPPED_DIRECTORY_FILES: usize = 1_000_000;
+const MAX_DROPPED_DIRECTORY_ENTRIES: usize = 1_000_000;
 const MAX_UNDO_STEPS: usize = 32;
 const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [160.0, 80.0, 90.0];
@@ -377,6 +380,50 @@ enum ModelExportAction {
     Decompile,
 }
 
+impl ModelExportAction {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Compile => "compile",
+            Self::Decompile => "decompile",
+        }
+    }
+
+    fn gerund(self) -> &'static str {
+        match self {
+            Self::Compile => "Compiling",
+            Self::Decompile => "Decompiling",
+        }
+    }
+
+    fn past(self) -> &'static str {
+        match self {
+            Self::Compile => "Compiled",
+            Self::Decompile => "Decompiled",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Compile => "compilation",
+            Self::Decompile => "decompilation",
+        }
+    }
+
+    fn title_noun(self) -> &'static str {
+        match self {
+            Self::Compile => "Compilation",
+            Self::Decompile => "Decompilation",
+        }
+    }
+
+    fn failure_title(self) -> &'static str {
+        match self {
+            Self::Compile => "Could not compile model",
+            Self::Decompile => "Could not decompile model",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SortColumn {
     Name,
@@ -567,6 +614,7 @@ impl EditHistory {
 }
 
 struct ModelCompileJob {
+    action: ModelExportAction,
     receiver: mpsc::Receiver<ModelCompileEvent>,
     cancel: Arc<AtomicBool>,
     started_at: Instant,
@@ -586,6 +634,7 @@ enum ModelCompileEvent {
 }
 
 struct ModelCompileOutcome {
+    action: ModelExportAction,
     exported: usize,
     skipped: usize,
     canceled: bool,
@@ -604,12 +653,12 @@ impl AddBatch {
         dirty_before: bool,
         category_before: Option<String>,
     ) -> Self {
-        let entry_lookup = archive
-            .entries
-            .iter()
-            .enumerate()
-            .map(|(index, entry)| ((entry.name.to_ascii_lowercase(), entry.type_id), index))
-            .collect();
+        let mut entry_lookup = HashMap::new();
+        for (index, entry) in archive.entries.iter().enumerate() {
+            entry_lookup
+                .entry((entry.name.to_ascii_lowercase(), entry.type_id))
+                .or_insert(index);
+        }
         Self {
             target_tab,
             selected_keys,
@@ -790,13 +839,17 @@ impl HakEditor {
 
     fn show_image_preview(&mut self, ui: &mut egui::Ui, entry: &archive::Entry) {
         let extension = entry.extension();
-        let size = entry.size().unwrap_or(0);
-        let key = format!(
-            "image-preview:{}:{}:{}:{}",
-            self.active_tab.unwrap_or(usize::MAX),
-            entry.filename(),
-            entry.type_id,
-            size
+        let size = entry
+            .size()
+            .map_err(|error| format!("Could not inspect image: {error}"));
+        let key = preview_cache_key(
+            "image-preview",
+            self.archive
+                .as_ref()
+                .map(Archive::view_key)
+                .unwrap_or((0, 0)),
+            entry,
+            size.as_ref().copied().unwrap_or(u64::MAX),
         );
 
         if self
@@ -805,6 +858,7 @@ impl HakEditor {
             .is_none_or(|cache| cache.key != key)
         {
             let result = (|| -> Result<CachedImage, String> {
+                let size = size?;
                 if size > MAX_IMAGE_FILE_SIZE {
                     return Err(format!(
                         "Image is too large to preview ({} limit)",
@@ -1178,13 +1232,17 @@ impl HakEditor {
         entry: &archive::Entry,
     ) -> Option<ModelExportAction> {
         let mut request_export = None;
-        let size = entry.size().unwrap_or(0);
-        let key = format!(
-            "model-preview:{}:{}:{}:{}",
-            self.active_tab.unwrap_or(usize::MAX),
-            entry.filename(),
-            entry.type_id,
-            size
+        let size = entry
+            .size()
+            .map_err(|error| format!("Could not inspect model: {error}"));
+        let key = preview_cache_key(
+            "model-preview",
+            self.archive
+                .as_ref()
+                .map(Archive::view_key)
+                .unwrap_or((0, 0)),
+            entry,
+            size.as_ref().copied().unwrap_or(u64::MAX),
         );
         if self
             .model_preview
@@ -1196,16 +1254,21 @@ impl HakEditor {
             // empty even when its geometry parsed correctly.
             self.model_camera.reset();
             self.model_viewport_render = None;
-            let bytes = entry
-                .read_prefix(size.min(MAX_MODEL_RENDER_BYTES))
-                .map_err(|error| format!("Could not read model: {error}"));
+            let bytes = size.as_ref().map_err(Clone::clone).and_then(|size| {
+                entry
+                    .read_prefix((*size).min(MAX_MODEL_RENDER_BYTES))
+                    .map_err(|error| format!("Could not read model: {error}"))
+            });
             let result = bytes.as_ref().map_err(Clone::clone).and_then(|bytes| {
                 decode_model_preview(
                     &bytes[..bytes.len().min(MAX_MODEL_PREVIEW_BYTES as usize)],
-                    size,
+                    size.as_ref().copied().unwrap_or(0),
                 )
             });
-            let scene = if size > MAX_MODEL_RENDER_BYTES {
+            let scene = if size
+                .as_ref()
+                .is_ok_and(|size| *size > MAX_MODEL_RENDER_BYTES)
+            {
                 Err(format!(
                     "Model rendering is limited to {} resources",
                     human_size(MAX_MODEL_RENDER_BYTES)
@@ -1511,6 +1574,7 @@ impl HakEditor {
         self.resource_view_cache = None;
         self.image_preview = None;
         self.model_preview = None;
+        self.model_viewport_render = None;
         Ok(())
     }
     fn load_tab(&mut self, index: usize) {
@@ -1532,6 +1596,8 @@ impl HakEditor {
         self.typeahead_pending = false;
         self.resource_middle_scroll_anchor = None;
         self.image_preview = None;
+        self.model_preview = None;
+        self.model_viewport_render = None;
     }
 
     fn set_category(&mut self, category: Option<String>) {
@@ -1959,6 +2025,8 @@ impl HakEditor {
         self.dirty |= changed;
         if changed {
             self.image_preview = None;
+            self.model_preview = None;
+            self.model_viewport_render = None;
         }
         if batch.conflict.is_some() {
             self.status = format!(
@@ -2063,23 +2131,28 @@ impl HakEditor {
                 let dirty_before = self.dirty;
                 let category_before = self.category.clone();
                 let allowed_entries = other
-                    .entries
-                    .iter()
+                    .effective_entries()
                     .filter(|entry| resource_types::is_nwn_ee_type(entry.type_id))
                     .collect::<Vec<_>>();
-                let unsupported_entries = other.entries.len() - allowed_entries.len();
+                let unsupported_entries = other
+                    .effective_entries()
+                    .filter(|entry| !resource_types::is_nwn_ee_type(entry.type_id))
+                    .count();
                 let Some(current) = self.archive.as_mut() else {
                     return;
                 };
+                let mut existing = HashMap::new();
+                for (index, entry) in current.entries.iter().enumerate() {
+                    existing
+                        .entry(Archive::incoming_entry_identity(entry))
+                        .or_insert(index);
+                }
                 let mut changes = BTreeMap::new();
                 for incoming in &allowed_entries {
                     let key = (incoming.name.to_ascii_lowercase(), incoming.type_id);
-                    let before = current
-                        .entries
-                        .iter()
-                        .find(|entry| {
-                            entry.type_id == key.1 && entry.name.eq_ignore_ascii_case(&key.0)
-                        })
+                    let before = existing
+                        .get(&key)
+                        .and_then(|index| current.entries.get(*index))
                         .cloned();
                     changes
                         .entry(key.clone())
@@ -2092,10 +2165,18 @@ impl HakEditor {
                             after: Some((*incoming).clone()),
                         });
                 }
-                let (added, replaced) = current.merge_entries(allowed_entries);
+                let (added, replaced) = match current.merge_entries(allowed_entries) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        self.fail("Could not merge archive", error);
+                        return;
+                    }
+                };
                 self.dirty |= added + replaced > 0;
                 if added + replaced > 0 {
                     self.image_preview = None;
+                    self.model_preview = None;
+                    self.model_viewport_render = None;
                     self.restore_selection_by_keys(&selected_keys);
                 }
                 self.status = format!(
@@ -2150,7 +2231,7 @@ impl HakEditor {
                 }
             }
         } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-            let mut count = 0;
+            let mut resources = Vec::with_capacity(self.selected.len());
             for index in self.selected.clone() {
                 let entry = &archive.entries[index];
                 let filename = match entry.safe_filename() {
@@ -2160,12 +2241,13 @@ impl HakEditor {
                         return;
                     }
                 };
-                if let Err(e) = archive.export_entry(index, dir.join(filename)) {
-                    self.fail("Could not export resources", e);
-                    return;
-                }
-                count += 1;
+                resources.push((entry.clone(), dir.join(filename)));
             }
+            if let Err(error) = archive::export_entries_parallel(&resources) {
+                self.fail("Could not export resources", error);
+                return;
+            }
+            let count = resources.len();
             self.status = format!("Exported {count} resources to {}", dir.display());
         }
     }
@@ -2178,6 +2260,10 @@ impl HakEditor {
     }
 
     fn compile_selected_models(&mut self) {
+        self.start_model_conversion(ModelExportAction::Compile);
+    }
+
+    fn start_model_conversion(&mut self, action: ModelExportAction) {
         if self.model_compile_job.is_some() {
             return;
         }
@@ -2190,8 +2276,7 @@ impl HakEditor {
             .copied()
             .filter(|index| {
                 archive.entries.get(*index).is_some_and(|entry| {
-                    entry.extension() == "mdl"
-                        && model_export_action(entry) == Ok(ModelExportAction::Compile)
+                    entry.extension() == "mdl" && model_export_action(entry) == Ok(action)
                 })
             })
             .collect();
@@ -2200,8 +2285,12 @@ impl HakEditor {
         }
         let destination = if model_indices.len() == 1 {
             let entry = &archive.entries[model_indices[0]];
+            let filter = match action {
+                ModelExportAction::Compile => "Aurora compiled model",
+                ModelExportAction::Decompile => "Aurora ASCII model",
+            };
             rfd::FileDialog::new()
-                .add_filter("Aurora compiled model", &["mdl"])
+                .add_filter(filter, &["mdl"])
                 .set_file_name(entry.filename())
                 .save_file()
                 .map(|path| (Some(path), None))
@@ -2219,12 +2308,13 @@ impl HakEditor {
         let compiler = match self.model_compiler.as_ref().expect("compiler initialized") {
             Ok(compiler) => compiler.path.clone(),
             Err(error) => {
-                self.fail("Could not compile model", error.clone());
+                self.fail(action.failure_title(), error.clone());
                 return;
             }
         };
 
         let request = ModelCompileRequest {
+            action,
             archive: archive.clone(),
             tabs: self.tabs.clone(),
             nwn_installation: self.nwn_installation.clone(),
@@ -2239,15 +2329,16 @@ impl HakEditor {
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || compile_models_worker(request, worker_cancel, sender));
         self.model_compile_job = Some(ModelCompileJob {
+            action,
             receiver,
             cancel,
             started_at: Instant::now(),
             completed: 0,
             total,
-            phase: "Preparing models".into(),
+            phase: format!("Preparing models for {}", action.noun()),
             current: String::new(),
         });
-        self.status = format!("Compiling {total} model(s)…");
+        self.status = format!("{} {total} model(s)…", action.gerund());
     }
 
     fn poll_model_compile_job(&mut self) {
@@ -2279,32 +2370,37 @@ impl HakEditor {
                     }
                 }
                 ModelCompileEvent::Finished(outcome) => {
+                    let action = outcome.action;
                     self.model_compile_job = None;
                     if let Some(error) = outcome.fatal_error {
-                        self.fail("Could not compile model", error);
+                        self.fail(action.failure_title(), error);
                     } else if outcome.canceled {
                         self.status = format!(
-                            "Compilation canceled — {} model(s) completed",
+                            "{} canceled — {} model(s) completed",
+                            action.title_noun(),
                             outcome.exported
                         );
                     } else if let Some(path) = outcome.single_path {
-                        self.status = format!("Compiled model to {}", path.display());
+                        self.status = format!("{} model to {}", action.past(), path.display());
                     } else if let Some(directory) = outcome.directory {
                         if outcome.skipped == 0 {
                             self.status = format!(
-                                "Compiled {} models to {}",
+                                "{} {} models to {}",
+                                action.past(),
                                 outcome.exported,
                                 directory.display()
                             );
                         } else if let Some(report_path) = outcome.report_path {
                             self.status = format!(
-                                "Compiled {} models, skipped {} — report: {}",
+                                "{} {} models, skipped {} — report: {}",
+                                action.past(),
                                 outcome.exported,
                                 outcome.skipped,
                                 report_path.display()
                             );
                             self.error = Some(format!(
-                                "Compilation completed with skipped models.\n\nCompiled: {}\nSkipped: {}\n\nFailure report:\n{}",
+                                "{} completed with skipped models.\n\nCompleted: {}\nSkipped: {}\n\nFailure report:\n{}",
+                                action.title_noun(),
                                 outcome.exported,
                                 outcome.skipped,
                                 report_path.display()
@@ -2315,10 +2411,18 @@ impl HakEditor {
             }
         }
         if disconnected && self.model_compile_job.is_some() {
+            let action = self
+                .model_compile_job
+                .as_ref()
+                .map(|job| job.action)
+                .unwrap_or(ModelExportAction::Compile);
             self.model_compile_job = None;
             self.fail(
-                "Could not compile model",
-                "the background compilation worker stopped unexpectedly",
+                action.failure_title(),
+                format!(
+                    "the background {} worker stopped unexpectedly",
+                    action.noun()
+                ),
             );
         }
         if self.model_compile_job.is_none() && self.quit_after_model_compile {
@@ -2329,80 +2433,7 @@ impl HakEditor {
     }
 
     fn decompile_selected_models(&mut self) {
-        let Some(archive) = self.archive.as_ref() else {
-            return;
-        };
-        let model_indices: Vec<usize> = self
-            .selected
-            .iter()
-            .copied()
-            .filter(|index| {
-                archive.entries.get(*index).is_some_and(|entry| {
-                    entry.extension() == "mdl"
-                        && model_export_action(entry) == Ok(ModelExportAction::Decompile)
-                })
-            })
-            .collect();
-        if model_indices.is_empty() {
-            return;
-        }
-        let destination = if model_indices.len() == 1 {
-            let entry = &archive.entries[model_indices[0]];
-            rfd::FileDialog::new()
-                .add_filter("Aurora ASCII model", &["mdl"])
-                .set_file_name(entry.filename())
-                .save_file()
-                .map(|path| (Some(path), None))
-        } else {
-            rfd::FileDialog::new()
-                .pick_folder()
-                .map(|path| (None, Some(path)))
-        };
-        let Some((single_path, directory)) = destination else {
-            return;
-        };
-        let mut exported = 0usize;
-        let mut failure = None;
-        for index in model_indices {
-            let entry = &archive.entries[index];
-            let result = entry
-                .size()
-                .map_err(|error| error.to_string())
-                .and_then(|size| {
-                    if size > MAX_MODEL_RENDER_BYTES {
-                        Err(format!(
-                            "{} exceeds the {} decompilation limit",
-                            entry.filename(),
-                            human_size(MAX_MODEL_RENDER_BYTES)
-                        ))
-                    } else {
-                        entry.read_prefix(size).map_err(|error| error.to_string())
-                    }
-                })
-                .and_then(|bytes| mdl::decompile(&bytes))
-                .and_then(|text| {
-                    let path = single_path
-                        .clone()
-                        .unwrap_or_else(|| directory.as_ref().unwrap().join(entry.filename()));
-                    fs::write(&path, text)
-                        .map(|()| path)
-                        .map_err(|error| error.to_string())
-                });
-            match result {
-                Ok(_) => exported += 1,
-                Err(error) => {
-                    failure = Some(format!("{}: {error}", entry.filename()));
-                    break;
-                }
-            }
-        }
-        if let Some(error) = failure {
-            self.fail("Could not decompile model", error);
-        } else if let Some(path) = single_path {
-            self.status = format!("Decompiled model to {}", path.display());
-        } else if let Some(directory) = directory {
-            self.status = format!("Decompiled {exported} models to {}", directory.display());
-        }
+        self.start_model_conversion(ModelExportAction::Decompile);
     }
     fn drag_selected(&mut self, frame: &eframe::Frame) {
         let Some(archive) = self.archive.as_ref() else {
@@ -2925,7 +2956,7 @@ impl eframe::App for HakEditor {
             if let Some(job) = self.model_compile_job.as_ref() {
                 job.cancel.store(true, Ordering::Relaxed);
                 self.quit_after_model_compile = true;
-                self.status = "Canceling model compilation before closing…".into();
+                self.status = format!("Canceling model {} before closing…", job.action.noun());
             } else {
                 self.request_quit();
             }
@@ -3804,7 +3835,7 @@ impl eframe::App for HakEditor {
                             ui.heading("Details");
                             ui.separator();
                             if let Some(entry) = &selected_entry {
-                                let entry_size = entry.size().unwrap_or(0);
+                                let entry_size = entry.size();
                                 let extension = entry.extension();
                                 let tileset_name = if extension == "set" {
                                     entry
@@ -3827,11 +3858,10 @@ impl eframe::App for HakEditor {
                                     ui.separator();
                                     ui.label(format!(
                                         "Size: {}",
-                                        if entry_size == 0 {
-                                            "?".into()
-                                        } else {
-                                            human_size(entry_size)
-                                        }
+                                        entry_size
+                                            .as_ref()
+                                            .map(|size| human_size(*size))
+                                            .unwrap_or_else(|_| "Unavailable".into())
                                     ));
                                     ui.separator();
                                     ui.label(format!("Type ID: 0x{:04x}", entry.type_id));
@@ -3850,11 +3880,17 @@ impl eframe::App for HakEditor {
                                             Ok(bytes) if extension == "2da" => {
                                                 show_2da_preview(ui, &bytes)
                                             }
-                                            Ok(bytes) if extension == "bmu" => {
-                                                show_bmu_preview(ui, &bytes, entry_size)
-                                            }
+                                            Ok(bytes) if extension == "bmu" => show_bmu_preview(
+                                                ui,
+                                                &bytes,
+                                                entry_size.as_ref().copied().unwrap_or(0),
+                                            ),
                                             Ok(bytes) if extension == "wav" => {
-                                                show_wav_resource_preview(ui, &bytes, entry_size)
+                                                show_wav_resource_preview(
+                                                    ui,
+                                                    &bytes,
+                                                    entry_size.as_ref().copied().unwrap_or(0),
+                                                )
                                             }
                                             Ok(bytes) if is_text_type(&extension) => {
                                                 let text = String::from_utf8_lossy(&bytes);
@@ -4837,7 +4873,11 @@ impl eframe::App for HakEditor {
                 .show(&ctx, |ui| {
                     ui.set_min_width(520.0);
                     ui.spacing_mut().item_spacing.y = 12.0;
-                    ui.label(RichText::new("Compiling models").size(22.0).strong());
+                    ui.label(
+                        RichText::new(format!("{} models", job.action.gerund()))
+                            .size(22.0)
+                            .strong(),
+                    );
                     ui.separator();
                     ui.label(RichText::new(&job.phase).size(17.0));
                     if !job.current.is_empty() {
@@ -5446,9 +5486,17 @@ fn stage_model_dependencies(
     source: &[u8],
     workspace: &Path,
     visited: &mut BTreeSet<String>,
+    staged_bytes: &mut u64,
 ) -> Result<Vec<String>, String> {
     let mut origins = Vec::new();
-    stage_model_dependencies_inner(resolver, source, workspace, visited, &mut origins)?;
+    stage_model_dependencies_inner(
+        resolver,
+        source,
+        workspace,
+        visited,
+        staged_bytes,
+        &mut origins,
+    )?;
     Ok(origins)
 }
 
@@ -5457,74 +5505,139 @@ fn stage_model_dependencies_inner(
     source: &[u8],
     workspace: &Path,
     visited: &mut BTreeSet<String>,
+    staged_bytes: &mut u64,
     origins: &mut Vec<String>,
 ) -> Result<(), String> {
-    let text = String::from_utf8_lossy(source);
-    for material in text.lines().filter_map(|line| {
-        let mut tokens = line.split_whitespace();
-        tokens
-            .next()
-            .is_some_and(|token| token.eq_ignore_ascii_case("materialname"))
-            .then(|| tokens.next())
-            .flatten()
-    }) {
-        let material = material
-            .strip_suffix(".mtr")
-            .or_else(|| material.strip_suffix(".MTR"))
-            .unwrap_or(material);
-        if material.is_empty() || material.eq_ignore_ascii_case("null") {
-            continue;
+    let mut owned_source = None;
+    loop {
+        let current = owned_source.as_deref().unwrap_or(source);
+        let text = String::from_utf8_lossy(current);
+        for material in text.lines().filter_map(|line| {
+            let mut tokens = line.split_whitespace();
+            tokens
+                .next()
+                .is_some_and(|token| token.eq_ignore_ascii_case("materialname"))
+                .then(|| tokens.next())
+                .flatten()
+        }) {
+            let material = material
+                .strip_suffix(".mtr")
+                .or_else(|| material.strip_suffix(".MTR"))
+                .unwrap_or(material);
+            if material.is_empty() || material.eq_ignore_ascii_case("null") {
+                continue;
+            }
+            validate_model_dependency_name(material, "material")?;
+            let key = format!("mtr:{}", material.to_ascii_lowercase());
+            if !claim_model_dependency(visited, key)? {
+                continue;
+            }
+            let Some(dependency) = resolver.resolve_material(material)? else {
+                continue;
+            };
+            claim_model_dependency_bytes(staged_bytes, dependency.bytes.len())?;
+            fs::write(
+                workspace.join(format!("{}.mtr", material.to_ascii_lowercase())),
+                &dependency.bytes,
+            )
+            .map_err(|error| error.to_string())?;
+            origins.push(format!("{material}.mtr from {}", dependency.origin));
         }
-        if material.contains(['/', '\\']) || material == "." || material == ".." {
-            return Err(format!("invalid material resource name {material:?}"));
-        }
-        let key = format!("mtr:{}", material.to_ascii_lowercase());
-        if !visited.insert(key) {
-            continue;
-        }
-        let Some(dependency) = resolver.resolve_material(material)? else {
-            continue;
+        let supermodel = text.lines().find_map(|line| {
+            let mut tokens = line.split_whitespace();
+            let directive = tokens.next()?;
+            if !directive.eq_ignore_ascii_case("setsupermodel") {
+                return None;
+            }
+            let _model_name = tokens.next()?;
+            tokens.next().map(str::to_string)
+        });
+        drop(text);
+        let Some(supermodel) = supermodel else {
+            return Ok(());
         };
+        if supermodel.eq_ignore_ascii_case("null") || supermodel.is_empty() {
+            return Ok(());
+        }
+        validate_model_dependency_name(&supermodel, "supermodel")?;
+        let key = supermodel.to_ascii_lowercase();
+        if !claim_model_dependency(visited, key)? {
+            return Ok(());
+        }
+        let Some(dependency) = resolver.resolve(&supermodel)? else {
+            // The compiled MDL stores the supermodel name but does not inline
+            // its payload. Match the Rust compiler and legacy game behavior
+            // by allowing dangling custom-content references to compile.
+            return Ok(());
+        };
+        claim_model_dependency_bytes(staged_bytes, dependency.bytes.len())?;
         fs::write(
-            workspace.join(format!("{}.mtr", material.to_ascii_lowercase())),
+            workspace.join(format!("{supermodel}.mdl")),
             &dependency.bytes,
         )
         .map_err(|error| error.to_string())?;
-        origins.push(format!("{material}.mtr from {}", dependency.origin));
-    }
-    let supermodel = text.lines().find_map(|line| {
-        let mut tokens = line.split_whitespace();
-        let directive = tokens.next()?;
-        if !directive.eq_ignore_ascii_case("setsupermodel") {
-            return None;
+        origins.push(format!("{supermodel}.mdl from {}", dependency.origin));
+        if dependency.bytes.get(..4) == Some(&[0, 0, 0, 0]) {
+            return Ok(());
         }
-        let _model_name = tokens.next()?;
-        tokens.next().map(str::to_string)
+        owned_source = Some(dependency.bytes);
+    }
+}
+
+fn claim_model_dependency(visited: &mut BTreeSet<String>, key: String) -> Result<bool, String> {
+    if visited.contains(&key) {
+        return Ok(false);
+    }
+    if visited.len() >= MAX_MODEL_DEPENDENCIES {
+        return Err(format!(
+            "model dependency count exceeds the safety limit ({MAX_MODEL_DEPENDENCIES})"
+        ));
+    }
+    visited.insert(key);
+    Ok(true)
+}
+
+fn claim_model_dependency_bytes(total: &mut u64, size: usize) -> Result<(), String> {
+    let size = u64::try_from(size)
+        .map_err(|_| "model dependency size cannot be represented safely".to_owned())?;
+    *total = total
+        .checked_add(size)
+        .filter(|total| *total <= MAX_STAGED_MODEL_DEPENDENCY_BYTES)
+        .ok_or_else(|| {
+            format!(
+                "staged model dependencies exceed the {} safety limit",
+                human_size(MAX_STAGED_MODEL_DEPENDENCY_BYTES)
+            )
+        })?;
+    Ok(())
+}
+
+fn validate_model_dependency_name(value: &str, kind: &str) -> Result<(), String> {
+    let invalid_character = value.bytes().any(|byte| {
+        !byte.is_ascii()
+            || byte.is_ascii_control()
+            || matches!(
+                byte,
+                b'/' | b'\\' | b':' | b'<' | b'>' | b'"' | b'|' | b'?' | b'*'
+            )
     });
-    let Some(supermodel) = supermodel else {
-        return Ok(());
-    };
-    if supermodel.eq_ignore_ascii_case("null") || supermodel.is_empty() {
-        return Ok(());
-    }
-    let key = supermodel.to_ascii_lowercase();
-    if !visited.insert(key) {
-        return Ok(());
-    }
-    let Some(dependency) = resolver.resolve(&supermodel)? else {
-        // The compiled MDL stores the supermodel name but does not inline its
-        // payload. Match the Rust compiler and legacy game behavior by
-        // allowing dangling custom-content references to compile.
-        return Ok(());
-    };
-    fs::write(
-        workspace.join(format!("{supermodel}.mdl")),
-        &dependency.bytes,
-    )
-    .map_err(|error| error.to_string())?;
-    origins.push(format!("{supermodel}.mdl from {}", dependency.origin));
-    if dependency.bytes.get(..4) != Some(&[0, 0, 0, 0]) {
-        stage_model_dependencies_inner(resolver, &dependency.bytes, workspace, visited, origins)?;
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    let windows_device = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
+        || (stem.len() == 4
+            && (stem.starts_with("com") || stem.starts_with("lpt"))
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if value.is_empty()
+        || value.len() > 64
+        || invalid_character
+        || matches!(value, "." | "..")
+        || value.ends_with(['.', ' '])
+        || windows_device
+    {
+        return Err(format!("invalid {kind} resource name {value:?}"));
     }
     Ok(())
 }
@@ -5604,6 +5717,7 @@ fn bundled_model_compiler() -> Result<ModelCompiler, String> {
 }
 
 struct ModelCompileRequest {
+    action: ModelExportAction,
     archive: Archive,
     tabs: Vec<TabState>,
     nwn_installation: Option<PathBuf>,
@@ -5630,9 +5744,13 @@ fn compile_models_worker(
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis());
-        directory.join(format!("AHE-model-compilation-failures-{timestamp}.txt"))
+        directory.join(format!(
+            "AHE-model-{}-failures-{timestamp}.txt",
+            request.action.noun()
+        ))
     });
     let mut outcome = ModelCompileOutcome {
+        action: request.action,
         exported: 0,
         skipped: 0,
         canceled: false,
@@ -5642,7 +5760,7 @@ fn compile_models_worker(
         fatal_error: None,
     };
     let workspace = match tempfile::Builder::new()
-        .prefix("ahe-model-compile-")
+        .prefix("ahe-model-convert-")
         .tempdir()
     {
         Ok(workspace) => workspace,
@@ -5653,12 +5771,15 @@ fn compile_models_worker(
         }
     };
     drag_cleanup::register(workspace.path(), Duration::ZERO);
-    let mut resolver = ModelDependencyResolver::new(
-        &request.archive,
-        &request.tabs,
-        request.nwn_installation.as_deref(),
-    );
+    let mut resolver = (request.action == ModelExportAction::Compile).then(|| {
+        ModelDependencyResolver::new(
+            &request.archive,
+            &request.tabs,
+            request.nwn_installation.as_deref(),
+        )
+    });
     let mut staged_dependencies = BTreeSet::new();
+    let mut staged_dependency_bytes = 0_u64;
     let mut failure_report = None;
     let mut batch = Vec::with_capacity(BATCH_SIZE);
     let mut visited = 0usize;
@@ -5677,21 +5798,30 @@ fn compile_models_worker(
             let size = entry.size().map_err(|error| error.to_string())?;
             if size > MAX_MODEL_RENDER_BYTES {
                 return Err(format!(
-                    "exceeds the {} compilation limit",
-                    human_size(MAX_MODEL_RENDER_BYTES)
+                    "exceeds the {} {} limit",
+                    human_size(MAX_MODEL_RENDER_BYTES),
+                    request.action.noun()
                 ));
             }
             let source = entry.read_prefix(size).map_err(|error| error.to_string())?;
-            stage_model_dependencies(
-                &mut resolver,
-                &source,
-                workspace.path(),
-                &mut staged_dependencies,
-            )?;
+            if let Some(resolver) = resolver.as_mut() {
+                stage_model_dependencies(
+                    resolver,
+                    &source,
+                    workspace.path(),
+                    &mut staged_dependencies,
+                    &mut staged_dependency_bytes,
+                )?;
+            } else if !valid_compiled_model(&source) {
+                return Err("resource is not a structurally valid compiled MDL".into());
+            }
             // The compiler accepts glob patterns as inputs. Stage under an
             // opaque neutral filename so archive resource names (which can
             // legitimately contain glob metacharacters) are always literal.
-            let input = workspace.path().join(format!("model-{index}.mdl.ascii"));
+            let input = workspace.path().join(match request.action {
+                ModelExportAction::Compile => format!("model-{index}.mdl.ascii"),
+                ModelExportAction::Decompile => format!("model-{index}.mdl"),
+            });
             fs::write(&input, &source).map_err(|error| error.to_string())?;
             let destination = request.single_path.clone().unwrap_or_else(|| {
                 request
@@ -5700,6 +5830,14 @@ fn compile_models_worker(
                     .expect("bulk compilation has a destination")
                     .join(&filename)
             });
+            if request.archive.path.as_ref().is_some_and(|archive_path| {
+                matches!(
+                    (fs::canonicalize(archive_path), fs::canonicalize(&destination)),
+                    (Ok(archive), Ok(destination)) if archive == destination
+                )
+            }) {
+                return Err("refusing to export a model over the open archive".into());
+            }
             Ok(PreparedModel {
                 filename,
                 input,
@@ -5725,12 +5863,13 @@ fn compile_models_worker(
         if visited.is_multiple_of(16) || visited == total {
             let _ = sender.send(ModelCompileEvent::Progress {
                 completed: outcome.exported + outcome.skipped,
-                phase: "Preparing models".into(),
+                phase: format!("Preparing models for {}", request.action.noun()),
                 current: display_name,
             });
         }
         if (batch.len() == BATCH_SIZE || visited == total)
             && let Err(error) = compile_prepared_batch(
+                request.action,
                 &request.compiler,
                 workspace.path(),
                 &mut batch,
@@ -5760,6 +5899,7 @@ fn compile_models_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn compile_prepared_batch(
+    action: ModelExportAction,
     compiler: &Path,
     workspace: &Path,
     batch: &mut Vec<PreparedModel>,
@@ -5775,7 +5915,7 @@ fn compile_prepared_batch(
     }
     let _ = sender.send(ModelCompileEvent::Progress {
         completed: outcome.exported + outcome.skipped,
-        phase: format!("Compiling batch of {} models", batch.len()),
+        phase: format!("{} batch of {} models", action.gerund(), batch.len()),
         current: batch
             .first()
             .map_or_else(String::new, |model| model.filename.clone()),
@@ -5784,34 +5924,55 @@ fn compile_prepared_batch(
         .iter()
         .map(|model| model.input.clone())
         .collect::<Vec<_>>();
-    let output = run_model_compiler_batch(compiler, workspace, &inputs, cancel)?;
+    let output = run_model_compiler_batch(action, compiler, workspace, &inputs, cancel)?;
     let diagnostics = compiler_diagnostics(&output.stdout, &output.stderr);
     let mut diagnostics_reported = false;
 
     for model in batch.drain(..) {
-        let output_path = model.input.with_extension("");
+        let output_path = model_compiler_output_path(action, &model.input)?;
         let result = (|| -> Result<(), String> {
-            let compiled = fs::read(&output_path).map_err(|error| {
+            let output_size = fs::metadata(&output_path)
+                .map_err(|error| {
+                    missing_compiler_output_error(&error, &diagnostics, &mut diagnostics_reported)
+                })?
+                .len();
+            if output_size > MAX_MODEL_RENDER_BYTES {
+                return Err(format!(
+                    "converter output exceeds the {} safety limit",
+                    human_size(MAX_MODEL_RENDER_BYTES)
+                ));
+            }
+            let converted = fs::read(&output_path).map_err(|error| {
                 missing_compiler_output_error(&error, &diagnostics, &mut diagnostics_reported)
             })?;
-            if !valid_compiled_model(&compiled) {
-                return Err("compiler output was not a valid binary MDL".into());
+            match action {
+                ModelExportAction::Compile if !valid_compiled_model(&converted) => {
+                    return Err("compiler output was not a valid binary MDL".into());
+                }
+                ModelExportAction::Decompile if !valid_ascii_model(&converted) => {
+                    return Err("decompiler output was not recognizable ASCII MDL".into());
+                }
+                _ => {}
             }
             // The preview parser is intentionally conservative and does not
             // understand every valid compiled skin/controller layout. The
             // compiler has already performed a structural binary validation;
             // do not reject that valid output merely because the optional
             // preview cannot reconstruct its faces.
-            fs::copy(&output_path, &model.destination).map_err(|error| error.to_string())?;
+            archive::atomic_write_file(&model.destination, |file| {
+                std::io::Write::write_all(file, &converted)
+            })
+            .map_err(|error| error.to_string())?;
             Ok(())
         })();
         let _ = fs::remove_file(&model.input);
         let model_name = model
             .filename
             .strip_suffix(".mdl")
-            .unwrap_or(&model.filename)
-            .to_ascii_lowercase();
-        if !staged_dependencies.contains(&model_name) {
+            .unwrap_or(&model.filename);
+        if action == ModelExportAction::Decompile
+            || !staged_dependencies.contains(&model_name.to_ascii_lowercase())
+        {
             let _ = fs::remove_file(&output_path);
         }
         match result {
@@ -5824,13 +5985,27 @@ fn compile_prepared_batch(
     }
     let _ = sender.send(ModelCompileEvent::Progress {
         completed: outcome.exported + outcome.skipped,
-        phase: "Validating compiled models".into(),
+        phase: format!("Validating {} models", action.past().to_ascii_lowercase()),
         current: String::new(),
     });
     Ok(())
 }
 
+fn model_compiler_output_path(action: ModelExportAction, input: &Path) -> Result<PathBuf, String> {
+    match action {
+        ModelExportAction::Compile => Ok(input.with_extension("")),
+        ModelExportAction::Decompile => {
+            let filename = input
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or_else(|| "model workspace path has no UTF-8 filename".to_owned())?;
+            Ok(input.with_file_name(format!("{filename}.ascii")))
+        }
+    }
+}
+
 fn run_model_compiler_batch(
+    action: ModelExportAction,
     compiler: &Path,
     workspace: &Path,
     inputs: &[PathBuf],
@@ -5839,7 +6014,7 @@ fn run_model_compiler_batch(
     let mut command = Command::new(compiler);
     command
         .arg("--quiet")
-        .arg("compile")
+        .arg(action.verb())
         .arg("--force")
         .arg("--output-dir")
         .arg(workspace);
@@ -5857,20 +6032,14 @@ fn run_model_compiler_batch(
     let mut child = command
         .spawn()
         .map_err(|error| format!("could not start model compiler: {error}"))?;
-    let stdout = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stdout, &mut bytes);
-            bytes
-        })
-    });
-    let stderr = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = std::io::Read::read_to_end(&mut stderr, &mut bytes);
-            bytes
-        })
-    });
+    let stdout = child
+        .stdout
+        .take()
+        .map(|mut stdout| thread::spawn(move || read_bounded_process_output(&mut stdout)));
+    let stderr = child
+        .stderr
+        .take()
+        .map(|mut stderr| thread::spawn(move || read_bounded_process_output(&mut stderr)));
     let status = loop {
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
@@ -5896,6 +6065,27 @@ fn run_model_compiler_batch(
     })
 }
 
+fn read_bounded_process_output(reader: &mut impl std::io::Read) -> Vec<u8> {
+    const LIMIT: usize = 1024 * 1024;
+    const TRUNCATED: &[u8] = b"\n[compiler output truncated]\n";
+    let mut output = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    let mut truncated = false;
+    loop {
+        let count = match std::io::Read::read(reader, &mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        let remaining = LIMIT.saturating_sub(output.len());
+        output.extend_from_slice(&buffer[..count.min(remaining)]);
+        truncated |= count > remaining;
+    }
+    if truncated {
+        output.extend_from_slice(TRUNCATED);
+    }
+    output
+}
+
 fn record_model_compilation_failure(
     outcome: &mut ModelCompileOutcome,
     report: &mut Option<std::io::BufWriter<fs::File>>,
@@ -5915,18 +6105,22 @@ fn append_model_compilation_failure(
     message: &str,
 ) -> Result<(), String> {
     if report.is_none() {
-        let file = fs::File::create(report_path).map_err(|error| {
-            format!(
-                "could not create compilation failure report {}: {error}",
-                report_path.display()
-            )
-        })?;
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(report_path)
+            .map_err(|error| {
+                format!(
+                    "could not create model conversion failure report {}: {error}",
+                    report_path.display()
+                )
+            })?;
         *report = Some(std::io::BufWriter::new(file));
     }
     let writer = report.as_mut().expect("failure report was initialized");
     std::io::Write::write_all(writer, message.as_bytes())
         .and_then(|()| std::io::Write::write_all(writer, b"\n"))
-        .map_err(|error| format!("could not write compilation failure report: {error}"))
+        .map_err(|error| format!("could not write model conversion failure report: {error}"))
 }
 
 fn compiler_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
@@ -5941,7 +6135,11 @@ fn compiler_diagnostics(stdout: &[u8], stderr: &[u8]) -> String {
     }
     const MAX_DIAGNOSTICS: usize = 4_000;
     if diagnostics.len() > MAX_DIAGNOSTICS {
-        diagnostics.truncate(MAX_DIAGNOSTICS);
+        let mut end = MAX_DIAGNOSTICS;
+        while !diagnostics.is_char_boundary(end) {
+            end -= 1;
+        }
+        diagnostics.truncate(end);
         diagnostics.push('…');
     }
     diagnostics
@@ -5977,12 +6175,39 @@ fn valid_compiled_model(bytes: &[u8]) -> bool {
         .is_some_and(|size| size <= bytes.len())
 }
 
+fn valid_ascii_model(bytes: &[u8]) -> bool {
+    if bytes.is_empty() || bytes.starts_with(&[0, 0, 0, 0]) {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut sample_end = text.len().min(64 * 1024);
+    while !text.is_char_boundary(sample_end) {
+        sample_end -= 1;
+    }
+    let sample = text[..sample_end].to_ascii_lowercase();
+    sample.contains("newmodel ")
+        && sample.contains("beginmodelgeom ")
+        && mdl::decompile(bytes).is_ok()
+}
+
 fn files_in_dropped_directory(root: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut directories = vec![root.to_path_buf()];
     let mut files = Vec::new();
+    let mut entries_seen = 0usize;
     while let Some(directory) = directories.pop() {
         for entry in fs::read_dir(directory)? {
             let entry = entry?;
+            entries_seen = entries_seen.saturating_add(1);
+            if entries_seen > MAX_DROPPED_DIRECTORY_ENTRIES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "directory tree contains more than {MAX_DROPPED_DIRECTORY_ENTRIES} entries"
+                    ),
+                ));
+            }
             let file_type = entry.file_type()?;
             if file_type.is_dir() {
                 directories.push(entry.path());
@@ -6079,24 +6304,86 @@ fn apply_archive_edit(archive: &mut Archive, edit: &ArchiveEdit, redo: bool) -> 
             }) {
                 validate_history_entry(entry)?;
             }
+            let mut existing_ids = HashSet::new();
+            existing_ids
+                .try_reserve(archive.entries.len())
+                .map_err(|_| "archive entry identity index is too large".to_owned())?;
+            for entry in &archive.entries {
+                if !existing_ids.insert(entry.instance_id()) {
+                    return Err("archive contains duplicated internal entry identities".into());
+                }
+            }
+
+            let mut targets = HashMap::new();
+            targets
+                .try_reserve(changes.len())
+                .map_err(|_| "edit transaction is too large".to_owned())?;
             for change in changes {
-                let index = archive.entries.iter().position(|entry| {
-                    entry.type_id == change.key.1 && entry.name.eq_ignore_ascii_case(&change.key.0)
-                });
-                let target = if redo {
+                let instance_id = change
+                    .before
+                    .as_ref()
+                    .or(change.after.as_ref())
+                    .ok_or_else(|| "edit transaction contains an empty change".to_owned())?
+                    .instance_id();
+                let expected_present = if redo {
+                    change.before.is_some()
+                } else {
+                    change.after.is_some()
+                };
+                if existing_ids.contains(&instance_id) != expected_present {
+                    return Err("archive state no longer matches the recorded edit".into());
+                }
+                let replacement = if redo {
                     change.after.as_ref()
                 } else {
                     change.before.as_ref()
                 };
-                match (index, target) {
-                    (Some(index), Some(entry)) => archive.entries[index] = entry.clone(),
-                    (Some(index), None) => {
-                        archive.entries.remove(index);
-                    }
-                    (None, Some(entry)) => archive.entries.push(entry.clone()),
-                    (None, None) => {}
+                if targets.insert(instance_id, replacement).is_some() {
+                    return Err("edit transaction targets one archive entry more than once".into());
                 }
             }
+
+            let addition_count = targets
+                .keys()
+                .filter(|instance_id| !existing_ids.contains(instance_id))
+                .count();
+            let mut additions = Vec::new();
+            additions
+                .try_reserve(addition_count)
+                .map_err(|_| "edit transaction is too large".to_owned())?;
+            for (instance_id, entry) in &targets {
+                if existing_ids.contains(instance_id) {
+                    continue;
+                }
+                let Some(entry) = entry else {
+                    return Err("recorded edit removes an entry that is already absent".into());
+                };
+                let mut entry = (*entry).clone();
+                entry.set_instance_id(*instance_id);
+                additions.push(entry);
+            }
+            targets.retain(|instance_id, _| existing_ids.contains(instance_id));
+
+            let capacity = archive.entries.len().saturating_add(addition_count);
+            let mut rebuilt = Vec::new();
+            rebuilt
+                .try_reserve(capacity)
+                .map_err(|_| "edited archive entry list is too large".to_owned())?;
+            for existing in archive.entries.drain(..) {
+                let instance_id = existing.instance_id();
+                match targets.remove(&instance_id) {
+                    Some(Some(replacement)) => {
+                        let mut replacement = replacement.clone();
+                        replacement.set_instance_id(instance_id);
+                        rebuilt.push(replacement);
+                    }
+                    Some(None) => {}
+                    None => rebuilt.push(existing),
+                }
+            }
+            debug_assert!(targets.is_empty());
+            rebuilt.extend(additions);
+            archive.entries = rebuilt;
             archive.finish_bulk_add();
         }
         ArchiveEdit::Description { before, after } => {
@@ -6275,6 +6562,16 @@ fn human_size(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+fn preview_cache_key(kind: &str, archive_key: (u64, u64), entry: &Entry, size: u64) -> String {
+    format!(
+        "{kind}:{}:{}:{}:{}:{size}",
+        archive_key.0,
+        archive_key.1,
+        entry.filename(),
+        entry.type_id,
+    )
 }
 
 fn estimated_time_remaining(elapsed: Duration, completed: usize, total: usize) -> Option<Duration> {
@@ -8092,6 +8389,25 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn import_lookup_targets_the_engine_effective_duplicate() {
+        let first_directory = tempfile::tempdir().unwrap();
+        let second_directory = tempfile::tempdir().unwrap();
+        let first = first_directory.path().join("sample.txt");
+        let second = second_directory.path().join("sample.txt");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let first_entry = archive.prepare_incoming_file(&first).unwrap();
+        let second_entry = archive.prepare_incoming_file(&second).unwrap();
+        archive.entries.push(first_entry);
+        archive.entries.push(second_entry);
+
+        let batch = AddBatch::new(Vec::new(), 0, BTreeSet::new(), &archive, false, None);
+        assert_eq!(batch.entry_lookup.get(&("sample".into(), 0x000a)), Some(&0));
+    }
+
+    #[test]
     fn compilation_times_are_formatted_readably() {
         assert_eq!(format_compilation_duration(Duration::from_secs(5)), "5s");
         assert_eq!(
@@ -8102,6 +8418,38 @@ mod clipboard_tests {
             format_compilation_duration(Duration::from_secs(3_661)),
             "1h 01m 01s"
         );
+    }
+
+    #[test]
+    fn preview_cache_keys_track_archive_identity_and_resource_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sample.txt");
+        fs::write(&path, b"same size").unwrap();
+        let mut first = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        first.add_file(&path).unwrap();
+        let second = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let initial = preview_cache_key(
+            "preview",
+            first.view_key(),
+            &first.entries[0],
+            first.entries[0].size().unwrap(),
+        );
+        let other_archive = preview_cache_key(
+            "preview",
+            second.view_key(),
+            &first.entries[0],
+            first.entries[0].size().unwrap(),
+        );
+        first.mark_resources_changed();
+        let changed = preview_cache_key(
+            "preview",
+            first.view_key(),
+            &first.entries[0],
+            first.entries[0].size().unwrap(),
+        );
+
+        assert_ne!(initial, other_archive);
+        assert_ne!(initial, changed);
     }
 
     #[test]
@@ -8571,11 +8919,13 @@ mod clipboard_tests {
         let mut resolver = ModelDependencyResolver::new(&active, &tabs, None);
         let workspace = tempfile::tempdir().unwrap();
         let source = b"newmodel cloak\nsetsupermodel cloak pfg2\nbeginmodelgeom cloak\nendmodelgeom cloak\ndonemodel cloak\n";
+        let mut staged_bytes = 0;
         let origins = stage_model_dependencies(
             &mut resolver,
             source,
             workspace.path(),
             &mut BTreeSet::new(),
+            &mut staged_bytes,
         )
         .expect("the open archive should satisfy the complete supermodel chain");
 
@@ -8598,11 +8948,13 @@ mod clipboard_tests {
         let mut resolver = ModelDependencyResolver::new(&active, &tabs, None);
         let workspace = tempfile::tempdir().unwrap();
         let source = b"newmodel demo\nsetsupermodel demo NULL\nbeginmodelgeom demo\nnode trimesh body\n parent NULL\n materialname tangent_material\nendnode\nendmodelgeom demo\ndonemodel demo\n";
+        let mut staged_bytes = 0;
         let origins = stage_model_dependencies(
             &mut resolver,
             source,
             workspace.path(),
             &mut BTreeSet::new(),
+            &mut staged_bytes,
         )
         .expect("the open archive should satisfy the referenced material");
 
@@ -8620,16 +8972,65 @@ mod clipboard_tests {
         let mut resolver = ModelDependencyResolver::new(&active, &[], None);
         let workspace = tempfile::tempdir().unwrap();
         let source = b"newmodel custom\nsetsupermodel custom missing_pheno\nbeginmodelgeom custom\nendmodelgeom custom\ndonemodel custom\n";
+        let mut staged_bytes = 0;
         let origins = stage_model_dependencies(
             &mut resolver,
             source,
             workspace.path(),
             &mut BTreeSet::new(),
+            &mut staged_bytes,
         )
         .expect("a missing supermodel should not prevent standalone compilation");
 
         assert!(origins.is_empty());
         assert!(!workspace.path().join("missing_pheno.mdl").exists());
+    }
+
+    #[test]
+    fn rejects_dependency_names_that_could_escape_or_alias_the_workspace() {
+        for value in [
+            "../escape",
+            r"folder\escape",
+            "/absolute",
+            "C:escape",
+            "NUL",
+        ] {
+            assert!(validate_model_dependency_name(value, "supermodel").is_err());
+        }
+        for value in ["pfg2", "Metal weathered", "cat_range_+1"] {
+            validate_model_dependency_name(value, "supermodel").unwrap();
+        }
+
+        let active = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let mut resolver = ModelDependencyResolver::new(&active, &[], None);
+        let workspace = tempfile::tempdir().unwrap();
+        let source = b"newmodel bad\nsetsupermodel bad ../escape\nbeginmodelgeom bad\nendmodelgeom bad\ndonemodel bad\n";
+        let mut staged_bytes = 0;
+        assert!(
+            stage_model_dependencies(
+                &mut resolver,
+                source,
+                workspace.path(),
+                &mut BTreeSet::new(),
+                &mut staged_bytes,
+            )
+            .is_err()
+        );
+        assert!(!workspace.path().join("escape.mdl").exists());
+    }
+
+    #[test]
+    fn model_dependency_staging_budgets_are_aggregate() {
+        let mut visited = (0..MAX_MODEL_DEPENDENCIES)
+            .map(|index| format!("dependency-{index}"))
+            .collect::<BTreeSet<_>>();
+        assert!(!claim_model_dependency(&mut visited, "dependency-0".into()).unwrap());
+        assert!(claim_model_dependency(&mut visited, "one-too-many".into()).is_err());
+
+        let mut bytes = MAX_STAGED_MODEL_DEPENDENCY_BYTES - 1;
+        claim_model_dependency_bytes(&mut bytes, 1).unwrap();
+        assert_eq!(bytes, MAX_STAGED_MODEL_DEPENDENCY_BYTES);
+        assert!(claim_model_dependency_bytes(&mut bytes, 1).is_err());
     }
 
     #[test]
@@ -8650,6 +9051,7 @@ mod clipboard_tests {
             .collect::<Vec<_>>();
         let compiler = bundled_model_compiler().unwrap();
         let output = run_model_compiler_batch(
+            ModelExportAction::Compile,
             &compiler.path,
             workspace.path(),
             &inputs,
@@ -8934,6 +9336,54 @@ mod clipboard_tests {
     }
 
     #[test]
+    fn resource_edit_history_distinguishes_physical_duplicate_entries() {
+        let first_directory = tempfile::tempdir().unwrap();
+        let second_directory = tempfile::tempdir().unwrap();
+        let first_path = first_directory.path().join("sample.txt");
+        let second_path = second_directory.path().join("sample.txt");
+        fs::write(&first_path, b"first").unwrap();
+        fs::write(&second_path, b"second").unwrap();
+
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        let first = archive.prepare_incoming_file(first_path).unwrap();
+        let second = archive.prepare_incoming_file(second_path).unwrap();
+        let first_id = first.instance_id();
+        let second_id = second.instance_id();
+        archive.entries.extend([first.clone(), second.clone()]);
+        archive.finish_bulk_add();
+
+        let delete_first = ArchiveEdit::Resources(vec![ResourceChange {
+            key: ("sample".into(), first.type_id),
+            before: Some(first),
+            after: None,
+        }]);
+        apply_archive_edit(&mut archive, &delete_first, true).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        assert_eq!(archive.entries[0].instance_id(), second_id);
+        assert_eq!(archive.entries[0].read_prefix(16).unwrap(), b"second");
+
+        apply_archive_edit(&mut archive, &delete_first, false).unwrap();
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[0].instance_id(), first_id);
+        assert_eq!(archive.entries[1].instance_id(), second_id);
+        assert_eq!(archive.entries[0].read_prefix(16).unwrap(), b"first");
+        assert_eq!(archive.entries[1].read_prefix(16).unwrap(), b"second");
+
+        let delete_second = ArchiveEdit::Resources(vec![ResourceChange {
+            key: ("sample".into(), second.type_id),
+            before: Some(second),
+            after: None,
+        }]);
+        apply_archive_edit(&mut archive, &delete_second, true).unwrap();
+        assert_eq!(archive.entries.len(), 1);
+        assert_eq!(archive.entries[0].instance_id(), first_id);
+        apply_archive_edit(&mut archive, &delete_second, false).unwrap();
+        assert_eq!(archive.entries.len(), 2);
+        assert_eq!(archive.entries[0].instance_id(), first_id);
+        assert_eq!(archive.entries[1].instance_id(), second_id);
+    }
+
+    #[test]
     fn edit_history_is_bounded_and_new_edits_clear_redo() {
         let transaction = |label: String| EditTransaction {
             label,
@@ -9027,6 +9477,7 @@ mod clipboard_tests {
         let (sender, receiver) = mpsc::channel();
         compile_models_worker(
             ModelCompileRequest {
+                action: ModelExportAction::Compile,
                 archive,
                 tabs: Vec::new(),
                 nwn_installation: None,
@@ -9060,6 +9511,79 @@ mod clipboard_tests {
         assert!(valid_compiled_model(
             &fs::read(destination.path().join("m129.mdl")).unwrap()
         ));
+    }
+
+    #[test]
+    fn background_decompilation_uses_the_bundled_full_converter() {
+        let source_directory = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let input = source_directory.path().join("full.mdl.ascii");
+        fs::write(
+            &input,
+            b"newmodel full\nsetsupermodel full NULL\nbeginmodelgeom full\nnode trimesh mesh\n parent NULL\n verts 3\n 0 0 0\n 1 0 0\n 0 1 0\n faces 1\n 0 1 2 1 0 1 2 0\nendnode\nendmodelgeom full\ndonemodel full\n",
+        )
+        .unwrap();
+        let compiler = bundled_model_compiler().unwrap();
+        let compiled = run_model_compiler_batch(
+            ModelExportAction::Compile,
+            &compiler.path,
+            source_directory.path(),
+            std::slice::from_ref(&input),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(compiled.status.success());
+
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive
+            .add_file(source_directory.path().join("full.mdl"))
+            .unwrap();
+        let (sender, receiver) = mpsc::channel();
+        compile_models_worker(
+            ModelCompileRequest {
+                action: ModelExportAction::Decompile,
+                archive,
+                tabs: Vec::new(),
+                nwn_installation: None,
+                model_indices: vec![0],
+                compiler: compiler.path.clone(),
+                single_path: Some(destination.path().join("full.mdl")),
+                directory: None,
+            },
+            Arc::new(AtomicBool::new(false)),
+            sender,
+        );
+        let outcome = receiver
+            .into_iter()
+            .find_map(|event| match event {
+                ModelCompileEvent::Finished(outcome) => Some(outcome),
+                ModelCompileEvent::Progress { .. } => None,
+            })
+            .unwrap();
+
+        assert!(outcome.fatal_error.is_none(), "{:?}", outcome.fatal_error);
+        assert_eq!(outcome.exported, 1);
+        let ascii = fs::read(destination.path().join("full.mdl")).unwrap();
+        assert!(valid_ascii_model(&ascii));
+        assert!(String::from_utf8_lossy(&ascii).contains("node trimesh mesh"));
+    }
+
+    #[test]
+    fn compiler_diagnostics_reader_is_bounded_but_drains_the_stream() {
+        let source = vec![b'x'; 2 * 1024 * 1024];
+        let mut cursor = std::io::Cursor::new(source);
+        let output = read_bounded_process_output(&mut cursor);
+        assert!(output.len() < 1024 * 1024 + 64);
+        assert!(output.ends_with(b"[compiler output truncated]\n"));
+        assert_eq!(cursor.position(), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn compiler_diagnostics_truncate_on_a_unicode_boundary() {
+        let diagnostics = "x".repeat(3_999) + "é";
+        let truncated = compiler_diagnostics(diagnostics.as_bytes(), &[]);
+        assert!(truncated.ends_with('…'));
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 
     #[cfg(target_os = "windows")]

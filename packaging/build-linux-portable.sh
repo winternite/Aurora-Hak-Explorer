@@ -13,6 +13,8 @@ trap 'find "$package" -depth -delete' EXIT
 
 install -Dm755 "$appimage" "$package/Aurora-Hak-Explorer.AppImage"
 install -Dm644 "$root/CHANGELOG.md" "$package/CHANGELOG.md"
+install -Dm644 "$root/LICENSE" "$package/LICENSE"
+install -Dm644 "$root/THIRD_PARTY_NOTICES.md" "$package/THIRD_PARTY_NOTICES.md"
 
 rm -f "$output"
 (cd "$package" && zip -q -9 -r "$output" .)

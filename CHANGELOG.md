@@ -2,6 +2,37 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.8 — 2026-08-24
+
+- Harden ERF/HAK and BIFF parsing against overlapping metadata, unsupported
+  fixed-resource tables, excessive localized-string counts or records, unsafe
+  names, and payloads that overlap archive structures while retaining V1.0/
+  V1.1 and legacy `erf` compatibility.
+- Preserve real-world archives with duplicate resource keys and noncanonical
+  ERF resource IDs. Duplicate `(ResRef, type)` entries remain inspectable and
+  round-trip intact while effective extraction and merging follow NWN's
+  first-entry-wins lookup behavior, and undo/redo distinguishes their physical
+  archive entries safely.
+- Make archive saves and resource exports verify exact source lengths and use
+  same-directory atomic replacement, preventing truncated outputs, source
+  self-overwrites, and destination-symlink traversal; detect colliding bulk
+  extraction filenames before writing.
+- Constrain KEY/BIF dependency lookup to the selected NWN installation, bound
+  aggregate KEY filenames and iterative model-dependency staging, reject unsafe
+  dependency names, bound compiler diagnostics and dropped-directory traversal,
+  and report corrupt indexed BIF data instead of treating it as missing.
+- Route both model compilation and decompilation through the bundled full Rust
+  converter in the existing cancellable background workflow, with validated,
+  atomic outputs and safe failure-report creation.
+- Correct compiled MDL `ignorefog` decoding, aggregate render-face accounting,
+  controller-array bounds, and ASCII numeric/index validation; refresh preview
+  caches by archive identity and revision and display zero-byte resources
+  accurately.
+- Restore the versioned Windows portable README and include license and
+  third-party notices in both portable ZIP layouts.
+- Update compatible transitive dependencies to resolve current RustSec
+  advisories without changing the application dependency surface.
+
 ## 1.3.7 — 2026-07-27
 
 - Treat NWN:EE's equivalent `NormalTangents` and `NormalAndSpecMapped` model

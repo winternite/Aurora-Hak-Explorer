@@ -31,7 +31,11 @@ package="$(mktemp -d "$root/build/Windows-${version}.XXXXXX")"
 trap 'find "$package" -depth -delete' EXIT
 
 install -Dm755 "$binary" "$package/Aurora-Hak-Explorer.exe"
+sed "s/@VERSION@/$version/g" "$root/packaging/WINDOWS-PORTABLE.txt" \
+  > "$package/README-WINDOWS.txt"
 install -Dm644 "$root/CHANGELOG.md" "$package/CHANGELOG.md"
+install -Dm644 "$root/LICENSE" "$package/LICENSE"
+install -Dm644 "$root/THIRD_PARTY_NOTICES.md" "$package/THIRD_PARTY_NOTICES.md"
 
 rm -f "$output"
 (cd "$package" && zip -q -9 -r "$output" .)

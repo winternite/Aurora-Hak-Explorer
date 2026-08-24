@@ -1,6 +1,6 @@
 [package]
 name = "aurora-nwnmdlcomp"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 description = "Modern Rust compiler and decompiler for Neverwinter Nights: Enhanced Edition MDL models"
