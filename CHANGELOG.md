@@ -13,8 +13,8 @@ All notable changes to Aurora Hak Explorer are recorded here.
   round-trip intact while effective extraction and merging follow NWN's
   first-entry-wins lookup behavior, and undo/redo distinguishes their physical
   archive entries safely.
-- Add a one-click action to copy the complete source of a previewed NSS script
-  to the system clipboard.
+- Add a one-click `Copy to clipboard` action for the complete source of a
+  previewed NSS script.
 - Make archive saves and resource exports verify exact source lengths and use
   same-directory atomic replacement, preventing truncated outputs, source
   self-overwrites, and destination-symlink traversal; detect colliding bulk

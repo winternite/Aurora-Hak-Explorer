@@ -3891,7 +3891,7 @@ impl eframe::App for HakEditor {
                                     ui.set_min_height(300.0);
                                     if extension == "nss" {
                                         if ui
-                                            .button("Copy script to clipboard")
+                                            .button("Copy to clipboard")
                                             .on_hover_text(
                                                 "Copy the complete NWScript source as text",
                                             )
