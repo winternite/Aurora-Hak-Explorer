@@ -8350,9 +8350,14 @@ fn show_2da_preview(ui: &mut egui::Ui, bytes: &[u8]) {
     let headers = split_2da_line(remaining[0]);
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         egui::Grid::new("2da_preview").striped(true).show(ui, |ui| {
-            ui.strong("Row ID");
-            for header in &headers {
-                ui.strong(header);
+            for header in std::iter::once("Row ID").chain(headers.iter().map(String::as_str)) {
+                ui.add_sized(
+                    [
+                        ui.available_width(),
+                        ui.text_style_height(&egui::TextStyle::Body),
+                    ],
+                    egui::Label::new(RichText::new(header).strong()).extend(),
+                );
             }
             ui.end_row();
             for line in remaining.iter().skip(1) {
@@ -8391,8 +8396,9 @@ mod two_da_preview_tests {
     use super::*;
 
     #[test]
-    fn headers_align_with_row_ids_and_named_column_values() {
-        let bytes = b"2DA V2.0\n\n   LABEL BODY_BAG TARGETABLE\n42 \"Dynamic Dwarf\" 6 1\n";
+    fn headers_are_centered_over_their_columns_and_values_stay_left_aligned() {
+        let bytes =
+            b"2DA V2.0\n\n   LABEL BODY_BAG TARGETABLE\n42 \"Dynamic Dwarf\" 6 1\n7 Elf 0 2\n";
         let ctx = egui::Context::default();
         let mut output = egui::FullOutput::default();
         // Let the grid settle its column widths before inspecting rendered text.
@@ -8408,31 +8414,37 @@ mod two_da_preview_tests {
                 |ui| show_2da_preview(ui, bytes),
             );
         }
-        let text_position = |label: &str| {
+        let text_rect = |label: &str| {
             output
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
                     egui::epaint::Shape::Text(text) if text.galley.text() == label => {
-                        Some(text.pos)
+                        Some(text.galley.rect.translate(text.pos.to_vec2()))
                     }
                     _ => None,
                 })
                 .unwrap_or_else(|| panic!("Missing preview text: {label}"))
         };
-        for (header, value) in [
-            ("LABEL", "Dynamic Dwarf"),
-            ("BODY_BAG", "6"),
-            ("TARGETABLE", "1"),
-            ("Row ID", "42"),
+        for (header, value, second_value) in [
+            ("LABEL", "Dynamic Dwarf", "Elf"),
+            ("BODY_BAG", "6", "0"),
+            ("TARGETABLE", "1", "2"),
+            ("Row ID", "42", "7"),
         ] {
-            let header_pos = text_position(header);
-            let value_pos = text_position(value);
+            let header_rect = text_rect(header);
+            let value_rect = text_rect(value);
+            let column_center =
+                value_rect.left() + header_rect.width().max(value_rect.width()) / 2.0;
             assert!(
-                (header_pos.x - value_pos.x).abs() < 1.0,
-                "{header} at {header_pos:?} is not aligned with {value} at {value_pos:?}"
+                (header_rect.center().x - column_center).abs() < 1.0,
+                "{header} at {header_rect:?} is not centered over {value} at {value_rect:?}"
             );
-            assert!(header_pos.y < value_pos.y);
+            assert!(
+                header_rect.bottom() <= value_rect.top(),
+                "{header} at {header_rect:?} overlaps {value} at {value_rect:?}"
+            );
+            assert!((value_rect.left() - text_rect(second_value).left()).abs() < 1.0);
         }
     }
 }

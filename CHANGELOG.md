@@ -4,7 +4,8 @@ All notable changes to Aurora Hak Explorer are recorded here.
 
 ## 1.3.9 — 2026-09-12
 
-- Fix 2DA preview column alignment by adding the missing Row ID header.
+- Fix 2DA preview column alignment by adding the missing Row ID header and
+  centering column headings above their data.
 
 ## 1.3.8 — 2026-08-24
 
