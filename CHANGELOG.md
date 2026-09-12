@@ -2,6 +2,10 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.9 — 2026-09-12
+
+- Fix 2DA preview column alignment by adding the missing Row ID header.
+
 ## 1.3.8 — 2026-08-24
 
 - Harden ERF/HAK and BIFF parsing against overlapping metadata, unsupported

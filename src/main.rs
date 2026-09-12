@@ -8350,6 +8350,7 @@ fn show_2da_preview(ui: &mut egui::Ui, bytes: &[u8]) {
     let headers = split_2da_line(remaining[0]);
     egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
         egui::Grid::new("2da_preview").striped(true).show(ui, |ui| {
+            ui.strong("Row ID");
             for header in &headers {
                 ui.strong(header);
             }
@@ -8383,6 +8384,57 @@ fn split_2da_line(line: &str) -> Vec<String> {
         fields.push(field);
     }
     fields
+}
+
+#[cfg(test)]
+mod two_da_preview_tests {
+    use super::*;
+
+    #[test]
+    fn headers_align_with_row_ids_and_named_column_values() {
+        let bytes = b"2DA V2.0\n\n   LABEL BODY_BAG TARGETABLE\n42 \"Dynamic Dwarf\" 6 1\n";
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        // Let the grid settle its column widths before inspecting rendered text.
+        for _ in 0..3 {
+            output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 400.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show_2da_preview(ui, bytes),
+            );
+        }
+        let text_position = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::epaint::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing preview text: {label}"))
+        };
+        for (header, value) in [
+            ("LABEL", "Dynamic Dwarf"),
+            ("BODY_BAG", "6"),
+            ("TARGETABLE", "1"),
+            ("Row ID", "42"),
+        ] {
+            let header_pos = text_position(header);
+            let value_pos = text_position(value);
+            assert!(
+                (header_pos.x - value_pos.x).abs() < 1.0,
+                "{header} at {header_pos:?} is not aligned with {value} at {value_pos:?}"
+            );
+            assert!(header_pos.y < value_pos.y);
+        }
+    }
 }
 
 #[cfg(test)]
