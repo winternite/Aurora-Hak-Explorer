@@ -14,6 +14,7 @@ mod mdl;
 mod resource_types;
 mod save_cleanup;
 mod single_instance;
+mod two_da;
 
 use archive::{Archive, ArchiveKind, ArchiveVersion, Entry, EntryData};
 use eframe::egui::{self, Color32, RichText};
@@ -56,7 +57,7 @@ const MAX_UNDO_BYTES: usize = 64 * 1024 * 1024;
 const DEFAULT_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [160.0, 80.0, 90.0];
 const MIN_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [80.0, 55.0, 65.0];
 const MAX_RESOURCE_COLUMN_WIDTHS: [f32; 3] = [600.0, 180.0, 180.0];
-const DISPLAY_VERSION: &str = env!("CARGO_PKG_VERSION");
+const DISPLAY_VERSION: &str = env!("AHE_DISPLAY_VERSION");
 type TextureDependencies = BTreeMap<String, Vec<archive::Entry>>;
 type TextureDependencyResult = (PathBuf, TextureDependencies);
 
@@ -265,6 +266,7 @@ struct HakEditor {
     resource_middle_scroll_anchor: Option<egui::Pos2>,
     resource_scroll_reset_pending: bool,
     image_preview: Option<ImagePreviewCache>,
+    two_da_preview: TwoDaPreview,
     model_preview: Option<ModelPreviewCache>,
     model_view: ModelView,
     model_camera: ModelCamera,
@@ -288,6 +290,126 @@ struct HoveredDropFile {
 struct ImagePreviewCache {
     key: String,
     result: Result<CachedImage, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct TwoDaPreviewKey {
+    archive: (u64, u64),
+    entry: u64,
+}
+
+impl TwoDaPreviewKey {
+    fn new(archive: &Archive, entry: &Entry) -> Self {
+        Self {
+            archive: archive.view_key(),
+            entry: entry.instance_id(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct TwoDaPreview {
+    key: Option<TwoDaPreviewKey>,
+    result: Option<Result<two_da::Table, String>>,
+    job: Option<TwoDaPreviewJob>,
+}
+
+struct TwoDaPreviewJob {
+    key: TwoDaPreviewKey,
+    cancel: Arc<AtomicBool>,
+    receiver: mpsc::Receiver<Result<two_da::Table, String>>,
+}
+
+impl Drop for TwoDaPreview {
+    fn drop(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+impl TwoDaPreview {
+    fn select(&mut self, key: Option<TwoDaPreviewKey>) {
+        if self.key != key {
+            self.key = key;
+            self.result = None;
+            if let Some(job) = &self.job {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn poll(&mut self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let result = match job.receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("2DA preview worker stopped before completing".into())
+            }
+        };
+        if self.key == Some(job.key) && !job.cancel.load(Ordering::Relaxed) {
+            self.result = Some(result);
+        }
+        self.job = None;
+    }
+
+    fn request(&mut self, key: TwoDaPreviewKey, entry: &Entry, context: &egui::Context) {
+        self.select(Some(key));
+        self.poll();
+        // Wait for cancellation to finish before starting another job. Rapid
+        // selection changes can never accumulate large in-flight file buffers.
+        if self.result.is_some() || self.job.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let entry = entry.clone();
+        let repaint = context.clone();
+        match thread::Builder::new()
+            .name("2da-preview".into())
+            .spawn(move || {
+                let result = load_two_da_preview(&entry, &worker_cancel);
+                let _ = sender.send(result);
+                repaint.request_repaint();
+            }) {
+            Ok(_) => {
+                self.job = Some(TwoDaPreviewJob {
+                    key,
+                    cancel,
+                    receiver,
+                })
+            }
+            Err(error) => self.result = Some(Err(format!("Could not start 2DA preview: {error}"))),
+        }
+    }
+}
+
+fn load_two_da_preview(entry: &Entry, cancel: &AtomicBool) -> Result<two_da::Table, String> {
+    let size = entry
+        .size()
+        .map_err(|error| format!("Could not inspect 2DA: {error}"))?;
+    if size > two_da::MAX_BYTES as u64 {
+        return Err(format!(
+            "2DA is too large to preview ({} limit)",
+            human_size(two_da::MAX_BYTES as u64)
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("2DA preview cancelled".into());
+    }
+    // One extra byte detects an external file growing between size() and open.
+    // read_prefix uses read_exact for archive slices and reports truncation.
+    let bytes = entry
+        .read_prefix(size + 1)
+        .map_err(|error| format!("Could not read 2DA: {error}"))?;
+    if bytes.len() as u64 != size {
+        return Err("2DA resource changed size while loading".into());
+    }
+    two_da::Table::parse(bytes, cancel)
 }
 
 struct CachedImage {
@@ -817,6 +939,7 @@ impl HakEditor {
             resource_middle_scroll_anchor: None,
             resource_scroll_reset_pending: false,
             image_preview: None,
+            two_da_preview: TwoDaPreview::default(),
             model_preview: None,
             model_view: ModelView::Model,
             model_camera: ModelCamera::default(),
@@ -835,6 +958,27 @@ impl HakEditor {
                     error
                 })
                 .ok(),
+        }
+    }
+
+    fn show_two_da_preview(&mut self, ui: &mut egui::Ui, entry: &Entry) {
+        let Some(archive) = &self.archive else {
+            return;
+        };
+        let key = TwoDaPreviewKey::new(archive, entry);
+        self.two_da_preview.request(key, entry, ui.ctx());
+        match &self.two_da_preview.result {
+            Some(Ok(table)) => show_2da_preview(ui, table, ("2da-preview", key)),
+            Some(Err(error)) => {
+                ui.colored_label(Color32::LIGHT_RED, error);
+            }
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Loading 2DA preview…");
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            }
         }
     }
 
@@ -2855,6 +2999,15 @@ impl eframe::App for HakEditor {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let two_da_key = (!self.compact_mode)
+            .then(|| {
+                let archive = self.archive.as_ref()?;
+                let entry = archive.entries.get(*self.selected.first()?)?;
+                (entry.extension() == "2da").then(|| TwoDaPreviewKey::new(archive, entry))
+            })
+            .flatten();
+        self.two_da_preview.select(two_da_key);
+        self.two_da_preview.poll();
         self.poll_texture_dependencies();
         self.poll_model_compile_job();
         if self.model_compile_job.is_some() {
@@ -3907,11 +4060,10 @@ impl eframe::App for HakEditor {
                                         if let Some(action) = self.show_model_preview(ui, entry) {
                                             self.export_selected_models(action);
                                         }
+                                    } else if extension == "2da" {
+                                        self.show_two_da_preview(ui, entry);
                                     } else {
                                         match entry.read_prefix(256 * 1024) {
-                                            Ok(bytes) if extension == "2da" => {
-                                                show_2da_preview(ui, &bytes)
-                                            }
                                             Ok(bytes) if extension == "bmu" => show_bmu_preview(
                                                 ui,
                                                 &bytes,
@@ -8328,80 +8480,454 @@ fn nwn_dds_to_standard(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Ok(output)
 }
 
-fn show_2da_preview(ui: &mut egui::Ui, bytes: &[u8]) {
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
-    let Some(signature) = lines.next() else {
-        ui.label("Empty 2DA file");
-        return;
-    };
-    ui.label(
-        RichText::new(signature)
-            .monospace()
-            .color(Color32::from_rgb(120, 190, 240)),
-    );
-    let remaining: Vec<_> = lines
-        .filter(|line| !line.trim_start().starts_with("DEFAULT:"))
-        .take(101)
-        .collect();
-    if remaining.is_empty() {
-        return;
-    }
-    let headers = split_2da_line(remaining[0]);
-    egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-        egui::Grid::new("2da_preview").striped(true).show(ui, |ui| {
-            for header in std::iter::once("Row ID").chain(headers.iter().map(String::as_str)) {
-                ui.add_sized(
-                    [
-                        ui.available_width(),
-                        ui.text_style_height(&egui::TextStyle::Body),
-                    ],
-                    egui::Label::new(RichText::new(header).strong()).extend(),
-                );
-            }
-            ui.end_row();
-            for line in remaining.iter().skip(1) {
-                for cell in split_2da_line(line) {
-                    ui.label(RichText::new(cell).monospace());
-                }
-                ui.end_row();
-            }
-        });
-    });
+fn two_da_column_widths(ui: &egui::Ui, table: &two_da::Table) -> Vec<f32> {
+    let mono = egui::TextStyle::Monospace.resolve(ui.style());
+    let body = egui::TextStyle::Body.resolve(ui.style());
+    let character_width = ui
+        .painter()
+        .layout_no_wrap("M".into(), mono, ui.visuals().text_color())
+        .size()
+        .x;
+    table
+        .headers()
+        .zip(&table.column_characters)
+        .map(|(header, count)| {
+            let header_width = ui
+                .painter()
+                .layout_no_wrap(
+                    header.into_owned(),
+                    body.clone(),
+                    ui.visuals().strong_text_color(),
+                )
+                .size()
+                .x;
+            header_width.max(*count as f32 * character_width)
+        })
+        .collect()
 }
 
-fn split_2da_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut field = String::new();
-    let mut quoted = false;
-    for character in line.trim().chars() {
-        match character {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !field.is_empty() {
-                    fields.push(std::mem::take(&mut field));
+fn show_2da_preview(ui: &mut egui::Ui, table: &two_da::Table, id: impl egui::AsIdSalt) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("2DA V2.0")
+                .monospace()
+                .color(Color32::from_rgb(120, 190, 240)),
+        );
+        ui.weak(format!("{} rows", table.row_count()));
+    });
+    if let Some(line) = table.extra_cells_line {
+        ui.colored_label(Color32::YELLOW, format!(
+            "Some rows have extra cells (first on line {line}); these are shown in Extra columns."
+        ));
+    }
+    let widths = two_da_column_widths(ui, table);
+    let spacing = ui.spacing().item_spacing;
+    let row_height = ui
+        .text_style_height(&egui::TextStyle::Monospace)
+        .max(ui.text_style_height(&egui::TextStyle::Body))
+        + spacing.y;
+    let width = widths.iter().sum::<f32>() + spacing.x * widths.len().saturating_sub(1) as f32;
+    // The details pane itself scrolls; explicitly bound the nested table to
+    // the window so its content height cannot expand to hundreds of thousands
+    // of rows and defeat virtualization.
+    let height = (ui.ctx().content_rect().height() - 260.0).max(300.0);
+    egui::ScrollArea::both()
+        .id_salt(id)
+        .auto_shrink(false)
+        .max_height(height)
+        .show_viewport(ui, |ui, viewport| {
+            let origin = ui.cursor().min;
+            ui.set_min_size(egui::vec2(
+                width,
+                row_height * (table.row_count() + 1) as f32,
+            ));
+            let first = (viewport.top() / row_height).floor().max(0.0) as usize;
+            let end = ((viewport.bottom() / row_height).ceil() as usize).min(table.row_count() + 1);
+            for row in first..end {
+                let top = origin.y + row as f32 * row_height;
+                if row > 0 && row % 2 == 0 {
+                    let stripe = egui::Rect::from_min_size(
+                        egui::pos2(origin.x, top),
+                        egui::vec2(width, row_height),
+                    );
+                    ui.painter()
+                        .rect_filled(stripe, 0.0, ui.visuals().faint_bg_color);
+                }
+                let cells: Box<dyn Iterator<Item = std::borrow::Cow<'_, str>>> = if row == 0 {
+                    Box::new(table.headers())
+                } else {
+                    Box::new(table.row(row - 1))
+                };
+                let mut left = origin.x;
+                for (column, (cell, column_width)) in cells.zip(&widths).enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left, top),
+                        egui::vec2(*column_width, row_height - spacing.y),
+                    );
+                    if ui.is_rect_visible(rect) {
+                        let (text, layout) = if row == 0 {
+                            (
+                                RichText::new(cell).strong(),
+                                egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            )
+                        } else {
+                            (
+                                RichText::new(cell).monospace(),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                            )
+                        };
+                        // Keep native egui label selection/copy and accessibility,
+                        // with identities stable across vertical and horizontal scrolls.
+                        ui.scope_builder(
+                            egui::UiBuilder::new()
+                                .id_salt((row, column))
+                                .max_rect(rect)
+                                .layout(layout),
+                            |ui| {
+                                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                                ui.add(egui::Label::new(text).extend());
+                            },
+                        );
+                    }
+                    left += column_width + spacing.x;
                 }
             }
-            c => field.push(c),
-        }
-    }
-    if !field.is_empty() {
-        fields.push(field);
-    }
-    fields
+        });
 }
 
 #[cfg(test)]
 mod two_da_preview_tests {
     use super::*;
 
+    fn preview_entry(directory: &Path, text: &[u8]) -> (Archive, Entry) {
+        let path = directory.join("preview.2da");
+        fs::write(&path, text).unwrap();
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.add_file(&path).unwrap();
+        let entry = archive.entries[0].clone();
+        (archive, entry)
+    }
+
+    #[test]
+    fn keys_invalidate_for_archives_revisions_and_physical_duplicates() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut archive, entry) = preview_entry(directory.path(), b"2DA V2.0\nA\n0 a\n");
+        let original = TwoDaPreviewKey::new(&archive, &entry);
+        let other = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        assert_ne!(original, TwoDaPreviewKey::new(&other, &entry));
+        archive.mark_resources_changed();
+        assert_ne!(original, TwoDaPreviewKey::new(&archive, &entry));
+        let mut duplicate = entry.clone();
+        duplicate.set_instance_id(entry.instance_id() + 1);
+        assert_ne!(
+            TwoDaPreviewKey::new(&archive, &entry),
+            TwoDaPreviewKey::new(&archive, &duplicate)
+        );
+    }
+
+    #[test]
+    fn stale_and_cancelled_results_are_discarded_even_when_reselecting_same_entry() {
+        let first = TwoDaPreviewKey {
+            archive: (1, 1),
+            entry: 1,
+        };
+        let second = TwoDaPreviewKey {
+            archive: (2, 1),
+            entry: 1,
+        };
+        for destination in [None, Some(second), Some(first)] {
+            let (sender, receiver) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let mut preview = TwoDaPreview {
+                key: Some(first),
+                result: Some(Err("old cached error".into())),
+                job: Some(TwoDaPreviewJob {
+                    key: first,
+                    cancel: cancel.clone(),
+                    receiver,
+                }),
+            };
+            preview.select(Some(second));
+            assert!(preview.result.is_none());
+            assert!(cancel.load(Ordering::Relaxed));
+            preview.select(destination);
+            sender
+                .send(Ok(two_da::Table::parse(
+                    b"2DA V2.0\nA\n0 a\n".to_vec(),
+                    &AtomicBool::new(false),
+                )
+                .unwrap()))
+                .unwrap();
+            preview.poll();
+            assert!(preview.result.is_none());
+            assert!(preview.job.is_none());
+        }
+    }
+
+    #[test]
+    fn pending_job_prevents_more_workers_and_completed_result_is_cached() {
+        let directory = tempfile::tempdir().unwrap();
+        let (archive, entry) = preview_entry(directory.path(), b"2DA V2.0\nA\n0 a\n");
+        let key = TwoDaPreviewKey::new(&archive, &entry);
+        let (sender, receiver) = mpsc::channel();
+        let old = TwoDaPreviewKey {
+            entry: key.entry + 1,
+            ..key
+        };
+        let mut preview = TwoDaPreview {
+            key: Some(old),
+            result: None,
+            job: Some(TwoDaPreviewJob {
+                key: old,
+                cancel: Arc::new(AtomicBool::new(false)),
+                receiver,
+            }),
+        };
+        let ctx = egui::Context::default();
+        preview.request(key, &entry, &ctx);
+        assert_eq!(preview.job.as_ref().unwrap().key, old);
+        drop(sender);
+        preview.request(key, &entry, &ctx);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while preview.result.is_none() {
+            assert!(Instant::now() < deadline, "preview worker did not finish");
+            thread::sleep(Duration::from_millis(1));
+            preview.poll();
+        }
+        assert_eq!(
+            preview
+                .result
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .row_count(),
+            1
+        );
+        // A cached frame must not reopen or reparse the resource.
+        fs::remove_file(directory.path().join("preview.2da")).unwrap();
+        preview.request(key, &entry, &ctx);
+        assert!(preview.job.is_none());
+        assert!(preview.result.as_ref().unwrap().is_ok());
+    }
+
+    #[test]
+    fn oversized_and_truncated_resources_fail_explicitly() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, mut entry) = preview_entry(directory.path(), b"2DA V2.0\nA\n0 a\n");
+        let path = directory.path().join("preview.2da");
+        let cancel = AtomicBool::new(false);
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(two_da::MAX_BYTES as u64 + 1).unwrap();
+        assert!(
+            load_two_da_preview(&entry, &cancel)
+                .unwrap_err()
+                .contains("too large")
+        );
+        file.set_len(5).unwrap();
+        entry.data = EntryData::ArchiveSlice {
+            path,
+            offset: 0,
+            size: 50,
+        };
+        assert!(
+            load_two_da_preview(&entry, &cancel)
+                .unwrap_err()
+                .contains("Could not read")
+        );
+    }
+
+    fn draw_scrolled_table(
+        ctx: &egui::Context,
+        table: &two_da::Table,
+        row: usize,
+        horizontal: f32,
+    ) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("test-details")
+                    .show(ui, |ui| {
+                        ui.heading("Details");
+                        ui.group(|ui| {
+                            let id = "scrolled-2da";
+                            let scroll_id = ui.make_persistent_id(egui::IdSalt::new(id));
+                            let mut state =
+                                egui::scroll_area::State::load(ctx, scroll_id).unwrap_or_default();
+                            let height = ui
+                                .text_style_height(&egui::TextStyle::Monospace)
+                                .max(ui.text_style_height(&egui::TextStyle::Body))
+                                + ui.spacing().item_spacing.y;
+                            let width = two_da_column_widths(ui, table).iter().sum::<f32>()
+                                + ui.spacing().item_spacing.x
+                                    * table.column_characters.len().saturating_sub(1) as f32;
+                            state.offset = egui::vec2(
+                                horizontal.min((width - ui.available_width() + 20.0).max(0.0)),
+                                (row as f32 * height).min(
+                                    ((table.row_count() + 1) as f32 * height - 300.0).max(0.0),
+                                ),
+                            );
+                            state.store(ctx, scroll_id);
+                            // Reproduce the application's nested details scroll area.
+                            show_2da_preview(ui, table, id);
+                        });
+                        ui.label("Resource Actions");
+                    });
+            },
+        )
+    }
+
+    fn drawn_text(output: &egui::FullOutput) -> Vec<&str> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::epaint::Shape::Text(text) => Some(text.galley.text()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn scrolling_reaches_row_255_and_last_column_without_drawing_the_whole_table() {
+        let mut text = String::from("2DA V2.0\nLABEL VALUE\n");
+        for row in 0..=255 {
+            text.push_str(&format!("{row} {}{row} end{row}\n", "a".repeat(150)));
+        }
+        let table = two_da::Table::parse(text.into_bytes(), &AtomicBool::new(false)).unwrap();
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            draw_scrolled_table(&ctx, &table, 0, 0.0);
+        }
+        let output = draw_scrolled_table(&ctx, &table, 256, 0.0);
+        assert!(
+            drawn_text(&output).contains(&"255"),
+            "{:?}",
+            drawn_text(&output)
+        );
+        assert!(!drawn_text(&output).contains(&"0"));
+        assert!(drawn_text(&output).len() < 100);
+        let output = draw_scrolled_table(&ctx, &table, 256, 2000.0);
+        assert!(drawn_text(&output).contains(&"end255"));
+    }
+
+    #[test]
+    #[ignore = "manual 400k-row release performance check; creates a temporary ~200 MiB fixture"]
+    fn benchmark_400k_row_preview() {
+        use std::io::Write;
+        const HEADERS: &str = "LABEL STRING_REF NAME RACE ENVMAP BLOODCOLR MODELTYPE WEAPONSCALE WING_TAIL_SCALE HELMET_SCALE_M HELMET_SCALE_F MOVERATE WALKDIST RUNDIST PERSPACE CREPERSPACE HEIGHT HITDIST PREFATCKDIST TARGETHEIGHT ABORTONPARRY RACIALTYPE HASLEGS HASARMS PORTRAIT SIZECATEGORY PERCEPTIONDIST FOOTSTEPTYPE SOUNDAPPTYPE HEADTRACK HEAD_ARC_H HEAD_ARC_V HEAD_NAME BODY_BAG TARGETABLE";
+        const VALUES: [&str; 34] = [
+            "****",
+            "Character_model",
+            "D",
+            "default",
+            "R",
+            "P",
+            "1",
+            "1",
+            "1.15",
+            "0.95",
+            "NORM",
+            "1.06",
+            "2.12",
+            "0.3",
+            "0.5",
+            "1.5",
+            "0.3",
+            "1.4",
+            "H",
+            "1",
+            "6",
+            "1",
+            "1",
+            "****",
+            "3",
+            "9",
+            "0",
+            "0",
+            "1",
+            "60",
+            "30",
+            "head_g",
+            "6",
+            "1",
+        ];
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("appearance.2da");
+        let mut writer = std::io::BufWriter::new(fs::File::create(&path).unwrap());
+        writeln!(writer, "2DA V2.0\n\n{HEADERS}").unwrap();
+        let suffix: String = VALUES.iter().map(|value| format!("{value:<14}")).collect();
+        for row in 0..400_000 {
+            writeln!(
+                writer,
+                "{row:<8} {label:<36}{suffix}",
+                label = format!("\"Creature {row:06}\"")
+            )
+            .unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
+        archive.add_file(&path).unwrap();
+        let entry = &archive.entries[0];
+        let started = Instant::now();
+        let table = load_two_da_preview(entry, &AtomicBool::new(false)).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(table.row_count(), 400_000);
+        assert_eq!(table.headers().count(), 36);
+        assert_eq!(table.row(399_999).next().unwrap(), "399999");
+        println!(
+            "400k rows, 35 columns: file={} bytes, load+parse={elapsed:?}, retained={} bytes",
+            entry.size().unwrap(),
+            table.storage_bytes()
+        );
+        #[cfg(target_os = "linux")]
+        for line in fs::read_to_string("/proc/self/status")
+            .unwrap()
+            .lines()
+            .filter(|line| line.starts_with("VmRSS:") || line.starts_with("VmHWM:"))
+        {
+            println!("{line}");
+        }
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            draw_scrolled_table(&ctx, &table, 0, 0.0);
+        }
+        let mut times = Vec::new();
+        let mut max_shapes = 0;
+        for frame in 0..120 {
+            let start = Instant::now();
+            let output =
+                draw_scrolled_table(&ctx, &table, frame * 3300, (frame % 4) as f32 * 1000.0);
+            times.push(start.elapsed());
+            max_shapes = max_shapes.max(output.shapes.len());
+            assert!(output.shapes.len() < 2000);
+        }
+        let output = draw_scrolled_table(&ctx, &table, 400_000, 0.0);
+        assert!(drawn_text(&output).contains(&"399999"));
+        times.sort();
+        println!(
+            "Headless egui scroll frames: median={:?}, p95={:?}, max={:?}, maximum shapes={max_shapes}",
+            times[60], times[114], times[119]
+        );
+    }
+
     #[test]
     fn headers_are_centered_over_their_columns_and_values_stay_left_aligned() {
         let bytes =
             b"2DA V2.0\n\n   LABEL BODY_BAG TARGETABLE\n42 \"Dynamic Dwarf\" 6 1\n7 Elf 0 2\n";
+        let table = two_da::Table::parse(bytes.to_vec(), &AtomicBool::new(false)).unwrap();
         let ctx = egui::Context::default();
         let mut output = egui::FullOutput::default();
-        // Let the grid settle its column widths before inspecting rendered text.
+        let mut widths = Vec::new();
+        // Let fonts and the scroll area settle before inspecting rendered text.
         for _ in 0..3 {
             output = ctx.run_ui(
                 egui::RawInput {
@@ -8411,7 +8937,10 @@ mod two_da_preview_tests {
                     )),
                     ..Default::default()
                 },
-                |ui| show_2da_preview(ui, bytes),
+                |ui| {
+                    widths = two_da_column_widths(ui, &table);
+                    show_2da_preview(ui, &table, "test-2da");
+                },
             );
         }
         let text_rect = |label: &str| {
@@ -8426,16 +8955,15 @@ mod two_da_preview_tests {
                 })
                 .unwrap_or_else(|| panic!("Missing preview text: {label}"))
         };
-        for (header, value, second_value) in [
-            ("LABEL", "Dynamic Dwarf", "Elf"),
-            ("BODY_BAG", "6", "0"),
-            ("TARGETABLE", "1", "2"),
-            ("Row ID", "42", "7"),
+        for (column, header, value, second_value) in [
+            (1, "LABEL", "Dynamic Dwarf", "Elf"),
+            (2, "BODY_BAG", "6", "0"),
+            (3, "TARGETABLE", "1", "2"),
+            (0, "Row ID", "42", "7"),
         ] {
             let header_rect = text_rect(header);
             let value_rect = text_rect(value);
-            let column_center =
-                value_rect.left() + header_rect.width().max(value_rect.width()) / 2.0;
+            let column_center = value_rect.left() + widths[column] / 2.0;
             assert!(
                 (header_rect.center().x - column_center).abs() < 1.0,
                 "{header} at {header_rect:?} is not centered over {value} at {value_rect:?}"

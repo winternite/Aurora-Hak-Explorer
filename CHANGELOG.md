@@ -2,6 +2,14 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.9b — 2026-10-23
+
+- Replace the silent 100-row/256 KiB 2DA preview cutoff with bounded background
+  loading and virtual scrolling for large tables. Preserve duplicate-resource
+  cache identity, discard obsolete jobs, and report malformed input or preview
+  limits explicitly. Show extra cells in irregular community tables with a
+  warning rather than losing their contents.
+
 ## 1.3.9 — 2026-09-12
 
 - Fix 2DA preview column alignment by adding the missing Row ID header and

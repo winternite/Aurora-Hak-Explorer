@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1 | tr -d '+')"
 target="x86_64-pc-windows-msvc"
 binary="$root/target/$target/release/aurora-hak-explorer.exe"
 output="${1:-$root/build/Aurora-Hak-Explorer-${version}-Windows-x86_64.zip}"

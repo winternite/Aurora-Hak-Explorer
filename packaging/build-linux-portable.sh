@@ -2,7 +2,7 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root/Cargo.toml" | head -1 | tr -d '+')"
 appimage="${1:-$root/build/Aurora-Hak-Explorer-${version}-x86_64.AppImage}"
 output="${2:-$root/build/Aurora-Hak-Explorer-${version}-Linux-x86_64.zip}"
 
