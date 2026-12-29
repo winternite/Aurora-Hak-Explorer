@@ -12,9 +12,9 @@ use crate::mdl::{
     MODEL_RES_TYPE, Model, ModelDiagnostic, ModelDiagnosticKind, ModelError, ModelResult, NodeKind,
     layout::{
         AABB_ENTRY_SIZE, AABB_HEADER_SIZE, ANIM_HEADER_SIZE, CONTROLLER_SIZE, DANGLY_HEADER_SIZE,
-        EMITTER_HEADER_SIZE, EVENT_SIZE, FACE_SIZE, FILE_HEADER_SIZE, LIGHT_HEADER_SIZE,
-        MESH_HEADER_SIZE, MESH_HEADER_SIZE_U32, MODEL_HEADER_SIZE, NODE_HEADER_SIZE,
-        REFERENCE_HEADER_SIZE, SKIN_HEADER_SIZE,
+        EMITTER_HEADER_SIZE, EVENT_SIZE, FACE_SIZE, FILE_HEADER_SIZE, INDEX_COUNTS, INDEX_OFFSETS,
+        LIGHT_HEADER_SIZE, MESH_HEADER_SIZE, MESH_HEADER_SIZE_U32, MODEL_HEADER_SIZE,
+        NODE_HEADER_SIZE, REFERENCE_HEADER_SIZE, SKIN_HEADER_SIZE, TRIANGLE_LIST, TRIANGLE_MODE,
     },
 };
 
@@ -1597,7 +1597,71 @@ impl<'a> BinaryParser<'a> {
         })
     }
 
+    // Keep malformed draw streams recoverable through decompilation. The
+    // compiler and validator promote these diagnostics to errors.
+    fn check_draw_indices(&mut self, offset: u32, faces: u32, vertices: u16) -> ModelResult<()> {
+        let counts = self.read_array_definition(offset + INDEX_COUNTS)?;
+        let offsets = self.read_array_definition(offset + INDEX_OFFSETS)?;
+        let batches = counts.used_entries;
+        if batches == 0 && offsets.used_entries == 0 {
+            if faces != 0 && self.read_model_u32(offset + 108)? != 0 {
+                return Err(ModelError::msg("renderable faces have no draw indices"));
+            }
+            return Ok(());
+        }
+        let mode = self.read_model_u8(offset + TRIANGLE_MODE)?;
+        if mode == 0 {
+            return Err(ModelError::msg("missing triangle mode"));
+        }
+        if batches != offsets.used_entries || batches > faces {
+            return Err(ModelError::msg("invalid draw batch counts"));
+        }
+        let table_len = usize::try_from(batches)
+            .ok()
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| ModelError::msg("draw table size overflow"))?;
+        for table in [&counts, &offsets] {
+            if table.pointer < MODEL_HEADER_SIZE as u32 || table.allocated_entries < batches {
+                return Err(ModelError::msg("invalid draw table header"));
+            }
+            self.ensure_model_range(table.pointer, table_len, "draw table")?;
+            self.mark_model_range(table.pointer, table_len);
+        }
+        let mut remaining = faces
+            .checked_mul(3)
+            .ok_or_else(|| ModelError::msg("draw index count overflow"))?;
+        for batch in 0..batches {
+            // The complete table ranges were checked above.
+            let count = self.read_model_u32(counts.pointer + batch * 4)?;
+            let raw = self.read_model_u32(offsets.pointer + batch * 4)?;
+            if count < 3 || (mode == TRIANGLE_LIST && count % 3 != 0) {
+                return Err(ModelError::msg("invalid draw index count"));
+            }
+            remaining = remaining
+                .checked_sub(count)
+                .ok_or_else(|| ModelError::msg("too many draw indices for mesh"))?;
+            let len = usize::try_from(count)
+                .ok()
+                .and_then(|n| n.checked_mul(2))
+                .ok_or_else(|| ModelError::msg("draw index size overflow"))?;
+            self.ensure_raw_range(raw, len, "draw indices")?;
+            self.mark_raw_range(raw, len);
+            if self
+                .read_raw_bytes(raw, len)?
+                .chunks_exact(2)
+                .any(|pair| u16::from_le_bytes([pair[0], pair[1]]) >= vertices)
+            {
+                return Err(ModelError::msg("draw index exceeds vertex count"));
+            }
+        }
+        if mode == TRIANGLE_LIST && remaining != 0 {
+            return Err(ModelError::msg("incomplete triangle list"));
+        }
+        Ok(())
+    }
+
     fn parse_mesh(&mut self, offset: u32) -> ModelResult<BinaryMesh> {
+        self.ensure_model_range(offset, MESH_HEADER_SIZE, "mesh header")?;
         self.mark_model_range(offset, MESH_HEADER_SIZE);
         let faces_def = self.read_array_definition(offset + 8)?;
         let faces = self.read_faces(&faces_def)?;
@@ -1619,10 +1683,16 @@ impl<'a> BinaryParser<'a> {
         let p_mdx_normals = self.read_model_i32(offset + 468)?;
         let p_mdx_colors = self.read_model_i32(offset + 472)?;
         let p_mdx_tangents = self.read_model_i32(offset + 488)?;
-        let p_mdx_bitangents = self.read_model_i32(offset + 496)?;
+        let p_mdx_signs = self.read_model_i32(offset + 496)?;
         let light_mapped = self.read_model_u8(offset + 500)?;
         let rotate_texture = self.read_model_u8(offset + 501)?;
 
+        if let Err(error) = self.check_draw_indices(offset, faces_def.used_entries, vertex_count) {
+            self.push_diagnostic(
+                ModelDiagnosticKind::InvalidDrawData,
+                format!("mesh at {offset:#x}: {error}"),
+            );
+        }
         let vertex_count_usize = usize::from(vertex_count);
         let vertices = self.read_raw_vec3_array(p_mdx_vertex, vertex_count_usize)?;
         let uv_sets = [
@@ -1644,29 +1714,28 @@ impl<'a> BinaryParser<'a> {
         .collect::<ModelResult<Vec<_>>>()?;
         let normals = self.read_raw_vec3_array(p_mdx_normals, vertex_count_usize)?;
         let tangent_vectors = self.read_raw_vec3_array(p_mdx_tangents, vertex_count_usize)?;
-        let bitangent_vectors = self.read_raw_vec3_array(p_mdx_bitangents, vertex_count_usize)?;
-        let tangents = tangent_vectors
-            .iter()
-            .enumerate()
-            .map(|(index, tangent)| {
-                let normal = normals.get(index).copied().unwrap_or([0.0, 0.0, 1.0]);
-                let bitangent = bitangent_vectors.get(index).copied().unwrap_or([0.0; 3]);
-                let cross = [
-                    normal[1] * tangent[2] - normal[2] * tangent[1],
-                    normal[2] * tangent[0] - normal[0] * tangent[2],
-                    normal[0] * tangent[1] - normal[1] * tangent[0],
-                ];
-                let handedness =
-                    if cross[0] * bitangent[0] + cross[1] * bitangent[1] + cross[2] * bitangent[2]
-                        < 0.0
-                    {
-                        -1.0
-                    } else {
-                        1.0
-                    };
-                [tangent[0], tangent[1], tangent[2], handedness]
-            })
+        // EE stores a scalar sign per vertex, not a second vector.
+        let mut tangents: Vec<_> = tangent_vectors
+            .into_iter()
+            .map(|[x, y, z]| [x, y, z, 1.0])
             .collect();
+        if let Ok(raw) = u32::try_from(p_mdx_signs)
+            && !tangents.is_empty()
+        {
+            // The number of vertices is a u16.
+            let len = tangents.len() * 4;
+            if let Err(error) = self.ensure_raw_range(raw, len, "tangent signs") {
+                self.push_diagnostic(ModelDiagnosticKind::InvalidDrawData, error.to_string());
+            } else {
+                self.mark_raw_range(raw, len);
+                let signs = self.read_raw_bytes(raw, len)?.chunks_exact(4);
+                for (tangent, bytes) in tangents.iter_mut().zip(signs) {
+                    if read_f32_slice(bytes).is_some_and(|sign| sign < 0.0) {
+                        tangent[3] = -1.0;
+                    }
+                }
+            }
+        }
         let colors = self.read_raw_rgba_array(p_mdx_colors, vertex_count_usize)?;
 
         Ok(BinaryMesh {

@@ -22,7 +22,7 @@ use crate::mdl::{
         POSITION_CONTROLLER, SCALE_CONTROLLER, SELF_ILLUM_COLOR_CONTROLLER,
         emitter_controller_definition, emitter_controller_definition_for,
     },
-    layout::{MESH_HEADER_SIZE, MODEL_HEADER_SIZE},
+    layout::{MESH_HEADER_SIZE, MODEL_HEADER_SIZE, TRIANGLE_LIST},
     lower_ascii_model, parse_binary_model_bytes,
 };
 
@@ -271,6 +271,15 @@ struct ExpandedMesh {
     source_vertex_count: usize,
     source_uv_count:     usize,
     face_vertices:       Vec<[u16; 3]>,
+    patches:             MeshPatches,
+}
+
+#[derive(Default)]
+struct MeshPatches {
+    faces:         usize,
+    index_counts:  usize,
+    index_offsets: usize,
+    raw_indices:   u32,
 }
 
 struct Compiler<'a> {
@@ -731,10 +740,10 @@ impl<'a> Compiler<'a> {
         }
         let generate_missing_tangents =
             uses_tangent_space_render_hint(node.material.render_hint.as_deref());
-        let expanded = expand_mesh(mesh, generate_missing_tangents)?;
+        let mut expanded = expand_mesh(mesh, generate_missing_tangents)?;
         let header_start = self.core.len();
         self.core.zeros(8);
-        let faces_pointer = self.core.placeholder();
+        expanded.patches.faces = self.core.placeholder();
         let face_count = checked_u32(mesh.faces.len(), "mesh face count")?;
         self.core.u32(face_count);
         self.core.u32(face_count);
@@ -771,12 +780,19 @@ impl<'a> Compiler<'a> {
             )?;
         }
         self.core.i32(node.material.tilefade.unwrap_or(0));
-        for _ in 0..4 {
-            self.core.empty_array();
-        }
+        // The two temporary arrays are empty on disk. The following two
+        // arrays point into model data, each with one entry per draw batch.
+        self.core.empty_array();
+        self.core.empty_array();
+        let batches = u32::from(face_count != 0);
+        expanded.patches.index_counts = self.core.len();
+        self.core.array(0, batches);
+        expanded.patches.index_offsets = self.core.len();
+        self.core.array(0, batches);
         self.core.i32(-1);
         self.core.u32(0);
-        self.core.u32(0);
+        self.core.u8(TRIANGLE_LIST);
+        self.core.zeros(3);
         self.core.i32(0);
 
         let vertex_pointer = self.core.placeholder();
@@ -810,8 +826,8 @@ impl<'a> Compiler<'a> {
             self.core.i32(-1);
         }
         self.core.i32(-1);
-        let bitangent_pointer = (!expanded.tangents.is_empty()).then(|| self.core.placeholder());
-        if bitangent_pointer.is_none() {
+        let handedness_pointer = (!expanded.tangents.is_empty()).then(|| self.core.placeholder());
+        if handedness_pointer.is_none() {
             self.core.i32(-1);
         }
         self.core.u8(
@@ -869,6 +885,14 @@ impl<'a> Compiler<'a> {
                 }
             }
         }
+        // The renderer consumes a separate u16 index stream, using the
+        // expanded vertices (including UV seams and split normals).
+        expanded.patches.raw_indices = checked_u32(self.raw.len(), "draw index raw offset")?;
+        for triangle in &expanded.face_vertices {
+            for &index in triangle {
+                self.raw.u16(index);
+            }
+        }
         if let Some(pointer) = tangent_pointer {
             self.core
                 .patch_u32(pointer, checked_u32(self.raw.len(), "tangent raw offset")?)?;
@@ -876,42 +900,23 @@ impl<'a> Compiler<'a> {
                 self.raw.vec3([value[0], value[1], value[2]]);
             }
         }
-        if let Some(pointer) = bitangent_pointer {
+        if let Some(pointer) = handedness_pointer {
             self.core.patch_u32(
                 pointer,
-                checked_u32(self.raw.len(), "bitangent raw offset")?,
+                checked_u32(self.raw.len(), "tangent sign raw offset")?,
             )?;
-            for (index, tangent) in expanded.tangents.iter().enumerate() {
-                let normal = expanded
-                    .normals
-                    .get(index)
-                    .copied()
-                    .unwrap_or([0.0, 0.0, 1.0]);
-                let cross = cross(normal, [tangent[0], tangent[1], tangent[2]]);
-                self.raw.vec3(scale3(cross, tangent[3]));
+            for tangent in &expanded.tangents {
+                self.raw.f32(if tangent[3] < 0.0 { -1.0 } else { 1.0 });
             }
         }
-
-        // Store the face pointer patch at the end without growing a public field.
-        self.core.patch_u32(faces_pointer, 0)?;
-        let mut expanded = expanded;
-        // `face_vertices` always exists; the sentinel entry carries the patch location.
-        expanded.face_vertices.push([
-            u16::try_from(faces_pointer & 0xffff).unwrap_or(0),
-            u16::try_from(faces_pointer >> 16).unwrap_or(0),
-            u16::MAX,
-        ]);
         Ok(expanded)
     }
 
     fn write_faces(&mut self, mesh: &SemanticMesh, expanded: &ExpandedMesh) -> ModelResult<()> {
-        let sentinel = expanded
-            .face_vertices
-            .last()
-            .ok_or_else(|| ModelError::msg("internal mesh face patch is missing"))?;
-        let patch = usize::from(sentinel[0]) | (usize::from(sentinel[1]) << 16);
-        self.core
-            .patch_u32(patch, checked_u32(self.core.len(), "face array offset")?)?;
+        self.core.patch_u32(
+            expanded.patches.faces,
+            checked_u32(self.core.len(), "face array offset")?,
+        )?;
         let adjacency = face_adjacency(&mesh.faces);
         for (face_index, face) in mesh.faces.iter().enumerate() {
             let points = face.vertex_indices.map(|index| {
@@ -933,6 +938,21 @@ impl<'a> Compiler<'a> {
             for vertex in expanded.face_vertices[face_index] {
                 self.core.u16(vertex);
             }
+        }
+        if !expanded.face_vertices.is_empty() {
+            let count = checked_u32(expanded.face_vertices.len(), "draw triangle count")?
+                .checked_mul(3)
+                .ok_or_else(|| ModelError::msg("draw index count overflow"))?;
+            self.core.patch_u32(
+                expanded.patches.index_counts,
+                checked_u32(self.core.len(), "draw count table offset")?,
+            )?;
+            self.core.u32(count);
+            self.core.patch_u32(
+                expanded.patches.index_offsets,
+                checked_u32(self.core.len(), "draw offset table offset")?,
+            )?;
+            self.core.u32(expanded.patches.raw_indices);
         }
         Ok(())
     }
@@ -2426,7 +2446,8 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
         original_uvs:        Vec::new(),
         source_vertex_count: mesh.vertices.len(),
         source_uv_count:     layers.first().map_or(0, |layer| layer.coordinates.len()),
-        face_vertices:       Vec::with_capacity(mesh.faces.len() + 1),
+        face_vertices:       Vec::with_capacity(mesh.faces.len()),
+        patches:             MeshPatches::default(),
     };
     if mesh.faces.is_empty() {
         return Ok(expanded);
@@ -2434,8 +2455,33 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
 
     let generated_normals = generate_corner_normals(mesh)?;
     let use_authored_normals = mesh.normals.len() >= mesh.vertices.len();
+    let generate = generate_missing_tangents
+        && !layers.is_empty()
+        && (mesh.tangents.len() < mesh.vertices.len()
+            || mesh.tangents.iter().any(|row| row.len() < 3));
+    let mut signs = Vec::new();
     let mut vertex_cache = BTreeMap::<Vec<u32>, u16>::new();
     for (face_index, face) in mesh.faces.iter().enumerate() {
+        // NWN shares generated tangents only within a single UV orientation.
+        // Mirrored triangles can share positions, normals and even edge UVs.
+        let mirrored = if generate {
+            let [a, b, c] = face
+                .uv_indices
+                .map(|i| layers[0].coordinates.get(i as usize));
+            match (a, b, c) {
+                (Some(a), Some(b), Some(c)) => {
+                    let [a, b, c] = [*a, *b, *c].map(|uv| uv.map(f64::from));
+                    (b[0] - a[0]) * (c[1] - a[1]) < (b[1] - a[1]) * (c[0] - a[0])
+                }
+                _ => {
+                    return Err(ModelError::msg(format!(
+                        "face {face_index} references missing UV"
+                    )))
+                }
+            }
+        } else {
+            false
+        };
         let mut face_vertices = [0u16; 3];
         for (corner, face_vertex) in face_vertices.iter_mut().enumerate() {
             let original = usize::try_from(face.vertex_indices[corner])
@@ -2465,7 +2511,7 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
                     })
                 })
                 .collect::<ModelResult<Vec<_>>>()?;
-            let key = vertex_key(
+            let mut key = vertex_key(
                 position,
                 normal,
                 color,
@@ -2473,6 +2519,11 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
                 face.group,
                 face.material_index,
             );
+            if generate {
+                key.push(u32::from(mirrored));
+            } else if let Some(tangent) = tangent {
+                key.extend(tangent.map(f32::to_bits));
+            }
             if let Some(existing) = vertex_cache.get(&key) {
                 *face_vertex = *existing;
                 continue;
@@ -2485,7 +2536,9 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
             expanded.original_vertices.push(original);
             expanded.original_uvs.push(uv_index);
             expanded.normals.push(normal);
-            if let Some(tangent) = tangent {
+            if generate {
+                signs.push(if mirrored { -1.0 } else { 1.0 });
+            } else if let Some(tangent) = tangent {
                 expanded.tangents.push(tangent);
             }
             if let Some(color) = color {
@@ -2498,8 +2551,8 @@ fn expand_mesh(mesh: &SemanticMesh, generate_missing_tangents: bool) -> ModelRes
         expanded.face_vertices.push(face_vertices);
     }
     normalize_optional_streams(&mut expanded);
-    if generate_missing_tangents && expanded.tangents.is_empty() && !expanded.uv_layers.is_empty() {
-        expanded.tangents = generate_tangents(&expanded);
+    if generate {
+        expanded.tangents = generate_tangents(&expanded, signs);
     }
     Ok(expanded)
 }
@@ -2682,9 +2735,8 @@ fn normalized_f64(value: [f64; 3]) -> [f32; 3] {
     }
 }
 
-fn generate_tangents(mesh: &ExpandedMesh) -> Vec<[f32; 4]> {
+fn generate_tangents(mesh: &ExpandedMesh, signs: Vec<f32>) -> Vec<[f32; 4]> {
     let mut tangent_sums = vec![[0.0_f64; 3]; mesh.positions.len()];
-    let mut bitangent_sums = vec![[0.0_f64; 3]; mesh.positions.len()];
     let uvs = &mesh.uv_layers[0];
     for vertices in &mesh.face_vertices {
         let [a, b, c] = vertices.map(usize::from);
@@ -2708,30 +2760,20 @@ fn generate_tangents(mesh: &ExpandedMesh) -> Vec<[f32; 4]> {
             inverse * (duv2[1] * edge1[1] - duv1[1] * edge2[1]),
             inverse * (duv2[1] * edge1[2] - duv1[1] * edge2[2]),
         ];
-        let bitangent = [
-            inverse * (-duv2[0] * edge1[0] + duv1[0] * edge2[0]),
-            inverse * (-duv2[0] * edge1[1] + duv1[0] * edge2[1]),
-            inverse * (-duv2[0] * edge1[2] + duv1[0] * edge2[2]),
-        ];
-        if tangent
-            .iter()
-            .chain(&bitangent)
-            .any(|value| !value.is_finite())
-        {
+        if tangent.iter().any(|value| !value.is_finite()) {
             continue;
         }
         for index in [a, b, c] {
             for axis in 0..3 {
                 tangent_sums[index][axis] += tangent[axis];
-                bitangent_sums[index][axis] += bitangent[axis];
             }
         }
     }
     tangent_sums
         .into_iter()
-        .zip(bitangent_sums)
+        .zip(signs)
         .enumerate()
-        .map(|(index, (mut tangent, bitangent))| {
+        .map(|(index, (mut tangent, handedness))| {
             let normal = mesh.normals[index].map(f64::from);
             let normal_dot_tangent =
                 normal[0] * tangent[0] + normal[1] * tangent[1] + normal[2] * tangent[2];
@@ -2754,20 +2796,6 @@ fn generate_tangents(mesh: &ExpandedMesh) -> Vec<[f32; 4]> {
                     *value /= length;
                 }
             }
-            let normal_cross_tangent = [
-                normal[1] * tangent[2] - normal[2] * tangent[1],
-                normal[2] * tangent[0] - normal[0] * tangent[2],
-                normal[0] * tangent[1] - normal[1] * tangent[0],
-            ];
-            let handedness = if normal_cross_tangent[0] * bitangent[0]
-                + normal_cross_tangent[1] * bitangent[1]
-                + normal_cross_tangent[2] * bitangent[2]
-                < 0.0
-            {
-                -1.0
-            } else {
-                1.0
-            };
             [
                 tangent[0] as f32,
                 tangent[1] as f32,

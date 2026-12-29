@@ -2,6 +2,16 @@
 
 All notable changes to Aurora Hak Explorer are recorded here.
 
+## 1.3.9c — 2026-12-29
+
+- Fix compiled models appearing invisible in Neverwinter Nights. The bundled
+  compiler now writes the triangle indices the game uses to draw each mesh.
+- Correct normal-map lighting by storing one tangent sign per vertex and
+  keeping mirrored UV seams separate.
+- Detect missing or invalid drawing indices during compilation and validation.
+  Older models can still be decompiled for recovery. Recompile affected models
+  from their original ASCII sources to apply the fix.
+
 ## 1.3.9b — 2026-10-23
 
 - Replace the silent 100-row/256 KiB 2DA preview cutoff with bounded background

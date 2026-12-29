@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fix invisible compiled meshes by writing the triangle lists used for drawing.
+  Store a tangent sign per vertex and split mirrored UV seams for normal maps.
+  Validate draw indices while keeping older models available for decompilation.
+
 ## 0.1.2 — 2026-08-24
 
 - Make the no-overwrite output guarantee race-free by using an atomic

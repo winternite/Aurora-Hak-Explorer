@@ -10198,6 +10198,19 @@ mod clipboard_tests {
         .unwrap();
         assert!(compiled.status.success());
 
+        // A face table alone can round-trip through the converter but leave
+        // the in-game renderer without a triangle to draw. Check the actual
+        // packaged helper, independently of the compiler's binary parser.
+        let bytes = fs::read(source_directory.path().join("full.mdl")).unwrap();
+        let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+        let root = 12 + word(12 + 72);
+        assert_eq!(bytes[root + 0x224], 3);
+        assert_eq!(word(root + 0x208), 1);
+        assert_eq!(word(root + 0x214), 1);
+        assert_eq!(word(12 + word(root + 0x204)), 3);
+        let indices = 12 + word(4) + word(12 + word(root + 0x210));
+        assert_eq!(&bytes[indices..indices + 6], &[0, 0, 1, 0, 2, 0]);
+
         let mut archive = Archive::new(ArchiveKind::Hak, ArchiveVersion::V1_0);
         archive
             .add_file(source_directory.path().join("full.mdl"))

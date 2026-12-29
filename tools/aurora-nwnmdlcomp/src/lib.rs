@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use nwnrs_types::mdl::{
-    BinaryToAsciiOptions, ModelEncoding, compile_ascii_model,
+    BinaryModel, BinaryToAsciiOptions, ModelDiagnosticKind, ModelEncoding, compile_ascii_model,
     compile_ascii_model_with_material_render_hints, detect_model_encoding,
     lower_binary_model_to_ascii_with_options, parse_binary_model_bytes, read_ascii_model,
     restore_compiled_model, write_ascii_model, write_original_binary_model,
@@ -143,8 +143,20 @@ fn compile_bytes_with_material_render_hints(
 
     routines::patch_bioware_routines(&mut output, &binary)
         .context("failed to finalize BioWare routine tables")?;
-    parse_binary_model_bytes(&output).context("compiled MDL failed self-validation")?;
+    checked_binary(&output).context("compiled MDL failed self-validation")?;
     Ok(output)
+}
+
+fn checked_binary(bytes: &[u8]) -> Result<BinaryModel> {
+    let model = parse_binary_model_bytes(bytes)?;
+    if let Some(problem) = model
+        .diagnostics()
+        .iter()
+        .find(|d| d.kind == ModelDiagnosticKind::InvalidDrawData)
+    {
+        bail!("invalid mesh draw data: {}", problem.message);
+    }
+    Ok(model)
 }
 
 fn referenced_material_names(source: &[u8]) -> BTreeSet<String> {
@@ -354,7 +366,7 @@ pub fn validate_bytes(source: &[u8]) -> Result<ValidationReport> {
                     legacy_compatibility: true,
                 },
             )?;
-            let model = parse_binary_model_bytes(&compiled)?;
+            let model = checked_binary(&compiled)?;
             Ok(ValidationReport {
                 encoding: ModelEncoding::Ascii,
                 model_name: model.name().to_owned(),
@@ -363,7 +375,7 @@ pub fn validate_bytes(source: &[u8]) -> Result<ValidationReport> {
             })
         }
         ModelEncoding::Compiled => {
-            let model = parse_binary_model_bytes(source)?;
+            let model = checked_binary(source)?;
             // Lowering catches semantic inconsistencies that a bounds-safe
             // binary traversal alone cannot identify.
             lower_binary_model_to_ascii_with_options(
@@ -701,6 +713,121 @@ donemodel
             &binary[mesh_offset + 112..mesh_offset + 116],
             &[0x28, 0xe8, 0x46, 0]
         );
+        Ok(())
+    }
+
+    fn word(bytes: &[u8], offset: usize) -> anyhow::Result<usize> {
+        Ok(usize::try_from(u32::from_le_bytes(
+            bytes[offset..offset + 4].try_into()?,
+        ))?)
+    }
+
+    #[test]
+    fn draw_indices_follow_expanded_faces_and_are_validated() -> anyhow::Result<()> {
+        // The second triangle uses a different UV at the same position.
+        let source = SIMPLE_MODEL
+            .replace("faces 1", "faces 2")
+            .replace("0 1 2 1 0 1 2 0", "0 1 2 1 0 1 2 0\n    0 1 2 1 2 1 2 0");
+        let mut bytes = compile_bytes(
+            source.as_bytes(),
+            CompileOptions {
+                legacy_compatibility: true,
+            },
+        )?;
+        let parsed = parse_binary_model_bytes(&bytes)?;
+        let node = 12 + usize::try_from(parsed.nodes()[1].offset)?;
+        let raw = 12 + word(&bytes, 4)?;
+        assert_eq!(bytes[node + 0x224], 3);
+        for table in [0x204, 0x210] {
+            assert_eq!(word(&bytes, node + table + 4)?, 1);
+            assert_eq!(word(&bytes, node + table + 8)?, 1);
+        }
+        let count = 12 + word(&bytes, node + 0x204)?;
+        let pointer = 12 + word(&bytes, node + 0x210)?;
+        assert_eq!(word(&bytes, count)?, 6);
+        let indices = raw + word(&bytes, pointer)?;
+        assert_eq!(
+            &bytes[indices..indices + 12],
+            &[0, 0, 1, 0, 2, 0, 3, 0, 1, 0, 2, 0]
+        );
+        validate_bytes(&bytes)?;
+
+        for (offset, value) in [(count, 3), (pointer, u32::MAX), (node + 0x224, 0)] {
+            let mut broken = bytes.clone();
+            broken[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+            assert!(validate_bytes(&broken).is_err());
+        }
+        let mut broken = bytes.clone();
+        broken[indices..indices + 2].copy_from_slice(&4u16.to_le_bytes());
+        assert!(validate_bytes(&broken).is_err());
+
+        // Old Aurora output can still be decompiled for recovery.
+        bytes[node + 0x204..node + 0x21c].fill(0);
+        bytes[node + 0x224] = 0;
+        assert!(validate_bytes(&bytes).is_err());
+        let ascii = decompile_bytes(&bytes, DecompileOptions::default())?;
+        validate_bytes(&ascii)?;
+        Ok(())
+    }
+
+    #[test]
+    fn tangent_signs_are_packed_as_one_float_per_vertex() -> anyhow::Result<()> {
+        let source = SIMPLE_MODEL.replace(
+            "bitmap tex01",
+            "bitmap tex01\n  renderhint NormalTangents\n  tangents 3\n    1 0 0 -1\n    1 0 0 1\n    1 0 0 -1",
+        );
+        let bytes = compile_bytes(
+            source.as_bytes(),
+            CompileOptions {
+                legacy_compatibility: true,
+            },
+        )?;
+        let parsed = parse_binary_model_bytes(&bytes)?;
+        let node = 12 + usize::try_from(parsed.nodes()[1].offset)?;
+        let raw = 12 + word(&bytes, 4)?;
+        let signs = raw + word(&bytes, node + 0x260)?;
+        let expected = [-1.0_f32, 1.0, -1.0];
+        let mesh = parsed.nodes()[1]
+            .mesh
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing mesh"))?;
+        assert_eq!(mesh.tangents.len(), 3);
+        for (i, sign) in expected.into_iter().enumerate() {
+            assert_eq!(
+                &bytes[signs + 4 * i..signs + 4 * i + 4],
+                &sign.to_le_bytes()
+            );
+            assert_eq!(mesh.tangents[i][3].to_bits(), sign.to_bits());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mirrored_uvs_split_shared_draw_vertices() -> anyhow::Result<()> {
+        let source = SIMPLE_MODEL
+            .replace("bitmap tex01", "renderhint NormalAndSpecMapped")
+            .replace("faces 1", "faces 2")
+            .replace("0 1 2 1 0 1 2 0", "0 1 2 1 0 1 2 0\n    0 1 2 1 0 2 1 0");
+        let bytes = compile_bytes(
+            source.as_bytes(),
+            CompileOptions {
+                legacy_compatibility: true,
+            },
+        )?;
+        let parsed = parse_binary_model_bytes(&bytes)?;
+        let mesh = parsed.nodes()[1]
+            .mesh
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing mesh"))?;
+        assert_eq!(mesh.vertices.len(), 6);
+        for (face, expected) in mesh.faces.iter().zip([1.0_f32, -1.0]) {
+            for index in face.vertex_indices {
+                assert_eq!(
+                    mesh.tangents[usize::from(index)][3].to_bits(),
+                    expected.to_bits()
+                );
+            }
+        }
         Ok(())
     }
 

@@ -925,6 +925,8 @@ pub enum ModelDiagnosticKind {
     MalformedValue,
     /// A payload row did not match the expected width or numeric shape.
     MalformedPayloadRow,
+    /// A compiled mesh cannot be drawn with its stored index or tangent data.
+    InvalidDrawData,
     /// Source or compiled data uses a value this implementation cannot
     /// preserve.
     UnsupportedValue,

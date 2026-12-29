@@ -9,6 +9,11 @@ pub(crate) const REFERENCE_HEADER_SIZE: usize = 68;
 pub(crate) const MESH_HEADER_SIZE: usize = 512;
 #[allow(clippy::cast_possible_truncation)]
 pub(crate) const MESH_HEADER_SIZE_U32: u32 = MESH_HEADER_SIZE as u32;
+// Relative to the mesh header, after the common node header.
+pub(crate) const INDEX_COUNTS: u32 = 404;
+pub(crate) const INDEX_OFFSETS: u32 = 416;
+pub(crate) const TRIANGLE_MODE: u32 = 436;
+pub(crate) const TRIANGLE_LIST: u8 = 3;
 pub(crate) const SKIN_HEADER_SIZE: usize = 192;
 pub(crate) const ANIM_HEADER_SIZE: usize = 56;
 pub(crate) const DANGLY_HEADER_SIZE: usize = 24;

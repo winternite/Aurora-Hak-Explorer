@@ -1,6 +1,6 @@
 fn main() {
     let version = std::env::var("CARGO_PKG_VERSION").expect("Cargo package version");
-    // Public letter suffixes use 1.3.9b; Cargo stores them as 1.3.9+b.
+    // Public letter suffixes use 1.3.9c; Cargo stores them as 1.3.9+c.
     println!(
         "cargo:rustc-env=AHE_DISPLAY_VERSION={}",
         version.replace('+', "")

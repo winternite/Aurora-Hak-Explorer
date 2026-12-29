@@ -44,8 +44,8 @@ cargo build --release
 
 The binary will be at `target/release/aurora-hak-explorer`.
 
-Letter-suffixed releases such as **1.3.9b** use Cargo build metadata
-(`1.3.9+b`) internally. The About dialog and packaging scripts derive the public
+Letter-suffixed releases such as **1.3.9c** use Cargo build metadata
+(`1.3.9+c`) internally. The About dialog and packaging scripts derive the public
 version from Cargo by removing the `+` separator.
 
 ## Format scope
